@@ -81,3 +81,51 @@ export function summarize(records) {
   }
   return { micro, settled, pending, directMicro, comparedMicro, compared }
 }
+
+// Formats raw market snapshot rows (as produced by the server plugin's market
+// lookup) into RPC market rows, sorted by discount then model. `balance` is
+// the validated credit balance in microdollars, or null when unavailable.
+export function formatMarketRows(rows, balance) {
+  const formatted = rows.map((row) => row.offer ? {
+    model: row.model,
+    discount: row.offer.discount,
+    provider: row.offer.provider,
+    trusted: row.offer.trusted,
+    ...(row.offer.input === null ? {} : { input: row.offer.input }),
+    ...(row.offer.output === null ? {} : { output: row.offer.output }),
+    ...(row.volume == null ? {} : { volume: row.volume }),
+    text: `${row.offer.discount.toFixed(2)}% ${row.offer.provider}${row.offer.trusted ? " T" : " U"}\n  In ${formatUsdMicro(row.offer.input)} / Out ${formatUsdMicro(row.offer.output)}\n  Est. In ${formatMtok(balance, row.offer.input)}M / Out ${formatMtok(balance, row.offer.output)}M`,
+  } : { model: row.model, text: row.text, ...(row.volume == null ? {} : { volume: row.volume }) })
+  formatted.sort((a, b) => (b.discount ?? -Infinity) - (a.discount ?? -Infinity) || a.model.localeCompare(b.model))
+  return { rows: formatted, ...(balance === null ? {} : { balance }) }
+}
+
+// Shared TTL cache with in-flight request deduplication. `load(key)` resolves
+// to `{ value, cache }`: the value is always returned to the caller, but it is
+// only stored in the cache when `cache` is true, so failed lookups (which must
+// be retried on the next call) are never served stale. `refresh: true`
+// bypasses both the cached entry and in-flight deduplication.
+export function createTtlCache({ ttlMs, now, load }) {
+  const cache = new Map()
+  const inflight = new Map()
+  async function lookup(key, { refresh = false } = {}) {
+    if (!refresh) {
+      const cached = cache.get(key)
+      if (cached && now() - cached.updated < ttlMs) return cached.value
+      const existing = inflight.get(key)
+      if (existing) return existing
+    }
+    const promise = (async () => {
+      const { value, cache: cacheable } = await load(key)
+      if (cacheable) cache.set(key, { value, updated: now() })
+      return value
+    })()
+    inflight.set(key, promise)
+    try {
+      return await promise
+    } finally {
+      if (inflight.get(key) === promise) inflight.delete(key)
+    }
+  }
+  return { lookup, clear: () => { cache.clear(); inflight.clear() } }
+}
