@@ -931,3 +931,157 @@ describe("default plugin export & tui.tsx transpile", () => {
     assert.equal(res.status, 0, res.stderr || res.stdout)
   })
 })
+
+const {
+  mutedColor,
+  errorColor,
+  discountColor,
+  formatSessionCost,
+  formatUpdatedTime,
+  formatMarketsHeader,
+  marketFallbackText,
+} = await import("./plugins/surplus-cost/tui-format.js")
+
+describe("tui-format.js: formatSessionCost", () => {
+  it("returns no-session / loading / error lines when value is missing", () => {
+    assert.equal(formatSessionCost(undefined, undefined, false), "Surplus cost: No active session")
+    assert.equal(formatSessionCost(undefined, "s1", false), "Surplus cost: Loading")
+    assert.equal(formatSessionCost(undefined, "s1", true), "Surplus cost: Unavailable (error)")
+  })
+
+  it("renders zero-cost with pending and stale suffix", () => {
+    const value = { micro: 0, settled: 0, pending: 2, directMicro: 0, comparedMicro: 0, compared: 0 }
+    assert.equal(
+      formatSessionCost(value, "s1", true),
+      "Surplus cost: $0.000000 (0 settled / 2 pending) [stale]\nvs. direct: Unknown",
+    )
+  })
+
+  it("renders None recorded with and without stale suffix", () => {
+    const value = { micro: 0, settled: 0, pending: 0, directMicro: 0, comparedMicro: 0, compared: 0 }
+    assert.equal(formatSessionCost(value, "s1", false), "Surplus cost: None recorded")
+    assert.equal(formatSessionCost(value, "s1", true), "Surplus cost: None recorded [stale]")
+  })
+
+  it("renders savings vs. direct with partial compared count and pending", () => {
+    const value = { micro: 1_500_000, settled: 3, pending: 1, directMicro: 2_000_000, comparedMicro: 1_400_000, compared: 2 }
+    assert.equal(
+      formatSessionCost(value, "s1", false),
+      "Surplus cost: $1.500000 (3 settled / 1 pending)\nvs. direct: 30.0% saved (2/3)",
+    )
+    const full = { micro: 1_500_000, settled: 3, pending: 0, directMicro: 2_000_000, comparedMicro: 1_400_000, compared: 3 }
+    assert.equal(
+      formatSessionCost(full, "s1", true),
+      "Surplus cost: $1.500000 (3 settled) [stale]\nvs. direct: 30.0% saved",
+    )
+  })
+
+  it("renders higher-than-direct, including beyond 100%", () => {
+    const higher = { micro: 2_500_000, settled: 2, pending: 0, directMicro: 2_000_000, comparedMicro: 2_400_000, compared: 2 }
+    assert.equal(
+      formatSessionCost(higher, "s1", false),
+      "Surplus cost: $2.500000 (2 settled)\nvs. direct: 20.0% higher",
+    )
+    const over = { micro: 0, settled: 1, pending: 0, directMicro: 1_000_000, comparedMicro: 3_000_000, compared: 1 }
+    assert.match(formatSessionCost(over, "s1", false), /200\.0% higher/)
+  })
+
+  it("leaves vs. direct Unknown when no compared requests or zero directMicro", () => {
+    const noCompared = { micro: 1_000_000, settled: 1, pending: 0, directMicro: 2_000_000, comparedMicro: 500_000, compared: 0 }
+    assert.equal(formatSessionCost(noCompared, "s1", false), "Surplus cost: $1.000000 (1 settled)\nvs. direct: Unknown")
+    const noDirect = { micro: 1_000_000, settled: 1, pending: 0, directMicro: 0, comparedMicro: 500_000, compared: 1 }
+    assert.equal(formatSessionCost(noDirect, "s1", false), "Surplus cost: $1.000000 (1 settled)\nvs. direct: Unknown")
+  })
+})
+
+describe("tui-format.js: formatMarketsHeader & formatUpdatedTime", () => {
+  it("renders balance value vs Unknown and respects settings.balance=false", () => {
+    const withBalance = { balance: true, sort: "discount", estimates: false }
+    const withValue = { rows: [{ model: "m" }], updated: 1_000_000_000_000, balance: 2_500_000 }
+    assert.equal(
+      formatMarketsHeader(withBalance, withValue, false),
+      "\nBalance: $2.5000\nSurplus Max Discount (USD/1M)\nBy discount\nUpdated 10:46:40",
+    )
+    assert.equal(
+      formatMarketsHeader(withBalance, { rows: [], updated: 0 }, false),
+      "\nBalance: Unknown\nSurplus Max Discount (USD/1M)\nBy discount",
+    )
+    const noBalance = { balance: false, sort: "discount", estimates: false }
+    assert.ok(!formatMarketsHeader(noBalance, withValue, false).includes("Balance"))
+  })
+
+  it("renders sort label, falls back to discount for unknown sort keys", () => {
+    const settings = { balance: false, sort: "volume", estimates: false }
+    assert.equal(
+      formatMarketsHeader(settings, undefined, false),
+      "Surplus Max Discount (USD/1M)\nBy 24h volume",
+    )
+    const unknown = { balance: false, sort: "bogus", estimates: false }
+    assert.equal(
+      formatMarketsHeader(unknown, undefined, false),
+      "Surplus Max Discount (USD/1M)\nBy discount",
+    )
+  })
+
+  it("appends (stale) to Updated line on error, or Market refresh failed when no timestamp", () => {
+    const settings = { balance: false, sort: "discount", estimates: false }
+    const markets = { rows: [{ model: "m" }], updated: 1_000_000_000_000 }
+    assert.ok(formatMarketsHeader(settings, markets, true).endsWith("Updated 10:46:40 (stale)"))
+    const noUpdated = { rows: [{ model: "m" }], updated: 0 }
+    assert.ok(formatMarketsHeader(settings, noUpdated, true).endsWith("Market refresh failed"))
+    assert.ok(!formatMarketsHeader(settings, noUpdated, false).includes("Market refresh failed"))
+  })
+
+  it("appends the estimates hint only when settings.estimates is on", () => {
+    const on = { balance: false, sort: "discount", estimates: true }
+    assert.ok(formatMarketsHeader(on, undefined, false).endsWith("Est. assumes all-in or all-out"))
+    const off = { balance: false, sort: "discount", estimates: false }
+    assert.ok(!formatMarketsHeader(off, undefined, false).includes("Est. assumes"))
+  })
+
+  it("formatUpdatedTime returns undefined for non-finite, non-number, and non-positive inputs", () => {
+    for (const bad of [undefined, NaN, Infinity, -Infinity, 0, -1, "1000", null]) {
+      assert.equal(formatUpdatedTime(bad), undefined)
+    }
+    const stamp = 1_000_000_000_000
+    const formatted = formatUpdatedTime(stamp)
+    assert.match(formatted, /^\d{2}:\d{2}:\d{2}$/)
+    assert.equal(formatted, new Date(stamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }))
+  })
+})
+
+describe("tui-format.js: marketFallbackText & theme colors", () => {
+  it("covers all four fallback branches", () => {
+    assert.equal(marketFallbackText({ rows: [], updated: 0 }, undefined, true), "No enabled surplus models")
+    assert.equal(marketFallbackText(undefined, undefined, false), "No active session")
+    assert.equal(marketFallbackText(undefined, "s1", true), "Market data unavailable (error)")
+    assert.equal(marketFallbackText(undefined, "s1", false), "Loading market data")
+  })
+
+  it("discountColor tier boundaries: >95 success, 90-95 warning, <90 error, invalid muted", () => {
+    const theme = {
+      text: { muted: "muted", error: "err", success: "ok", warning: "warn" },
+    }
+    assert.equal(discountColor(theme, 100), "ok")
+    assert.equal(discountColor(theme, 95.5), "ok")
+    assert.equal(discountColor(theme, 95), "warn")
+    assert.equal(discountColor(theme, 90), "warn")
+    assert.equal(discountColor(theme, 89.9), "err")
+    assert.equal(discountColor(theme, 0), "err")
+    for (const bad of [undefined, NaN, Infinity, -1, 101]) {
+      assert.equal(discountColor(theme, bad), "muted")
+    }
+  })
+
+  it("color helpers fall back through theme token chains", () => {
+    assert.equal(mutedColor({ text: { muted: "tm" } }), "tm")
+    assert.equal(mutedColor({ muted: "m" }), "m")
+    assert.equal(mutedColor({}), undefined)
+    assert.equal(errorColor({ text: { error: "te" } }), "te")
+    assert.equal(errorColor({ error: "e" }), "e")
+    assert.equal(errorColor({ status: { error: "se" } }), "se")
+    assert.equal(errorColor({ danger: "d" }), "d")
+    assert.equal(errorColor({}), undefined)
+    assert.equal(discountColor({ text: { muted: "m" } }, 42), "m")
+  })
+})
