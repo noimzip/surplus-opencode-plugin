@@ -699,6 +699,315 @@ describe("plugin reconcile & rpc.session", () => {
   })
 })
 
+describe("plugin failure paths (routing, storage, retries, credentials)", () => {
+  it("pending settlement clears retry state so the next session() retries immediately", async () => {
+    let time = 1_000_000
+    let settlementCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          return jsonResponse({ settlement_status: "pending", buyer_cost_micro: null })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+    store.set("requests/s1/req-pending", { requestID: "req-pending" })
+
+    const initial = await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    assert.equal(initial.pending, 1)
+    // A pending charge is not a zero charge: the record stays untouched
+    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
+
+    // No backoff is recorded for still-pending settlements, so an immediate retry happens
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
+  })
+
+  it("reconcile network rejection leaves the record pending with backoff recorded", async () => {
+    let time = 2_000_000
+    let settlementCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          throw new Error("network unreachable")
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+    store.set("requests/s1/req-netfail", { requestID: "req-netfail" })
+
+    const summary = await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    assert.equal(summary.pending, 1)
+    assert.deepEqual(store.get("requests/s1/req-netfail"), { requestID: "req-netfail" })
+
+    // Within the 5s base backoff the rejected lookup is not retried
+    time += 4_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+    assert.deepEqual(store.get("requests/s1/req-netfail"), { requestID: "req-netfail" })
+  })
+
+  it("doubles reconcile backoff on consecutive failures and caps growth at 300s", async () => {
+    let time = 3_000_000
+    let settlementCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          return new Response("gateway down", { status: 503 })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+    store.set("requests/s1/req-backoff", { requestID: "req-backoff" })
+
+    // Attempt 1 -> 5s backoff: 4_999ms later no retry, at exactly 5s a retry
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    time += 4_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+
+    // Attempt 2 -> 10s (doubled): 9_999ms later no retry, at exactly 10s a retry
+    time += 9_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 3)
+
+    // Attempts 3..6 (20s, 40s, 80s, 160s): each jump lands well past the next attempt
+    for (let attempt = 4; attempt <= 6; attempt++) {
+      time += 400_000
+      await rpc.session({ sessionID: "s1" })
+      await flushAsync()
+      assert.equal(settlementCalls, attempt)
+    }
+
+    // Attempt 7 hits the 300s cap instead of the uncapped 320s (5000 * 2^6):
+    // 299_999ms later it must not have retried yet...
+    time += 400_000
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 7)
+    time += 299_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 7)
+    // ...but exactly 300s after the 7th failure it retries
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 8)
+  })
+
+  it("http.response swallows storage get/set errors so accounting never breaks the stream", async () => {
+    let settlementCalls = 0
+    const { hooks, ctx, store } = await setupPlugin({
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          return jsonResponse({ settlement_status: "settled", buyer_cost_micro: 10, direct_cost_micro: 20 })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // storage.get throws: hook resolves, nothing recorded, response untouched
+    const getError = new Error("storage get failed")
+    ctx.storage.get = async () => {
+      throw getError
+    }
+    const getEvent = {
+      sessionID: "s1",
+      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-get" } }),
+    }
+    await assert.doesNotReject(hooks.response(getEvent))
+    await flushAsync()
+    assert.equal(getEvent.response.status, 200)
+    assert.equal(store.size, 0)
+    assert.equal(settlementCalls, 0)
+
+    // storage.set throws: hook resolves, nothing recorded, reconcile never started
+    ctx.storage.get = async () => undefined
+    ctx.storage.set = async () => {
+      throw new Error("storage set failed")
+    }
+    const setEvent = {
+      sessionID: "s1",
+      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-set" } }),
+    }
+    await assert.doesNotReject(hooks.response(setEvent))
+    await flushAsync()
+    assert.equal(store.size, 0)
+    assert.equal(settlementCalls, 0)
+  })
+
+  it("fails closed to /min95/ when the market floor lookup is non-OK (503), without caching the failure", async () => {
+    let marketCalls = 0
+    const { hooks } = await setupPlugin({
+      fetch: async (url) => {
+        if (url.includes("/api/markets/")) {
+          marketCalls++
+          return new Response("market unavailable", { status: 503 })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    const originalReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer token" },
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    const event = { sessionID: "s1", request: originalReq }
+    await hooks.request(event)
+    assert.equal(event.request, originalReq)
+    assert.equal(new URL(event.request.url).pathname, "/min95/v1/chat/completions")
+
+    // A failed floor lookup is not cached: the next request retries the market
+    const secondReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    const secondEvent = { sessionID: "s1", request: secondReq }
+    await hooks.request(secondEvent)
+    assert.equal(secondEvent.request, secondReq)
+    assert.equal(marketCalls, 2)
+  })
+
+  it("markets() omits balance when the balance lookup fails or is non-OK (never reports 0)", async () => {
+    let balanceAttempts = 0
+    const { rpc } = await setupPlugin({
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.endsWith("/v1/payments/balance")) {
+          balanceAttempts++
+          if (balanceAttempts === 1) return new Response("unavailable", { status: 503 })
+          if (balanceAttempts === 2) throw new Error("balance network error")
+          return jsonResponse({ credit_balance_usdc: "0" })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // Non-OK balance response: omitted, not zero
+    const nonOk = await rpc.markets({ sessionID: "s1" })
+    assert.equal("balance" in nonOk, false)
+    assert.equal(nonOk.balance, undefined)
+
+    // Balance fetch rejection: omitted, not zero
+    const rejected = await rpc.markets({ sessionID: "s1" })
+    assert.equal("balance" in rejected, false)
+    assert.equal(rejected.balance, undefined)
+
+    // A real zero balance is reported as 0 once the lookup succeeds
+    const zero = await rpc.markets({ sessionID: "s1" })
+    assert.equal(zero.balance, 0)
+    assert.equal(balanceAttempts, 3)
+  })
+
+  it("never rewrites bodyless GET or already-consumed-body requests (no floor lookup)", async () => {
+    let marketCalls = 0
+    const { hooks } = await setupPlugin({
+      fetch: async (url) => {
+        if (url.includes("/api/markets/")) {
+          marketCalls++
+          return jsonResponse({ depth: { best_live_discount_pct: 98.15 } })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // A bodyless GET carries no JSON body.model to route on: the hook fails closed to /min95/
+    // (empty-body json() rejects inside the fail-safe try/catch) and never hits the market.
+    const getReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions")
+    const getEvent = { sessionID: "s1", request: getReq }
+    await hooks.request(getEvent)
+    assert.equal(getEvent.request, getReq)
+    assert.equal(new URL(getEvent.request.url).pathname, "/min95/v1/chat/completions")
+
+    // A request whose body was already consumed returns early: no rewrite, no floor lookup
+    const consumedReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    await consumedReq.json()
+    const consumedEvent = { sessionID: "s1", request: consumedReq }
+    await hooks.request(consumedEvent)
+    assert.equal(consumedEvent.request, consumedReq)
+    assert.equal(new URL(consumedEvent.request.url).pathname, "/min95/v1/chat/completions")
+
+    assert.equal(marketCalls, 0)
+  })
+
+  it("captures case-insensitive and padded bearer tokens, ignores empty tokens", async () => {
+    const authHeaders = []
+    const { hooks, rpc } = await setupPlugin({
+      env: {},
+      models: () => [],
+      fetch: async (url, opts) => {
+        if (url.endsWith("/v1/payments/balance")) {
+          authHeaders.push(opts?.headers?.Authorization)
+          return jsonResponse({ credit_balance_usdc: "100" })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // Whitespace-only token is ignored: no credential, so no balance lookup at all
+    await hooks.request({
+      sessionID: "s-empty",
+      request: new Request("https://api.surplusintelligence.ai/v1/models", {
+        headers: { authorization: "Bearer   " },
+      }),
+    })
+    const empty = await rpc.markets({ sessionID: "s-empty" })
+    assert.equal(authHeaders.length, 0)
+    assert.equal(empty.balance, undefined)
+
+    // Lowercase "bearer " prefix and surrounding whitespace are handled
+    await hooks.request({
+      sessionID: "s-lower",
+      request: new Request("https://api.surplusintelligence.ai/v1/models", {
+        headers: { authorization: "bearer   padded-token   " },
+      }),
+    })
+    const lower = await rpc.markets({ sessionID: "s-lower" })
+    assert.deepEqual(authHeaders, ["Bearer padded-token"])
+    assert.equal(lower.balance, 100)
+  })
+})
+
 describe("plugin marketOffers & rpc.markets", () => {
   it("caches for 60s, supports refresh: true bypass, and deduplicates in-flight requests", async () => {
     let time = 200_000
