@@ -48,6 +48,8 @@ const {
 } = await import("./plugins/surplus-cost/core.js")
 const { defaults, sorts, fields, sortRows, rowText } = await import("./plugins/surplus-cost/display.js")
 
+const SURPLUS_ORIGIN = "https://api.surplusintelligence.ai"
+
 function jsonResponse(body, { status = 200, headers = {} } = {}) {
   return new Response(JSON.stringify(body), {
     status,
@@ -114,6 +116,72 @@ async function setupPlugin({
     cleanup,
     ctx,
   }
+}
+
+/**
+ * Build an http.request hook event whose request POSTs `body` (object or raw
+ * string) to the Surplus origin. `body` may be a non-JSON string to exercise
+ * fail-closed parsing.
+ */
+function requestEvent(path, { sessionID = "s1", body, headers } = {}) {
+  const init = { method: "POST" }
+  if (body !== undefined) init.body = typeof body === "string" ? body : JSON.stringify(body)
+  if (headers) init.headers = headers
+  return { sessionID, request: new Request(`${SURPLUS_ORIGIN}${path}`, init) }
+}
+
+/** Build an http.request hook event that carries an Authorization header. */
+function authEvent(sessionID, bearer) {
+  return {
+    sessionID,
+    request: new Request(`${SURPLUS_ORIGIN}/v1/models`, {
+      headers: { authorization: `Bearer ${bearer}` },
+    }),
+  }
+}
+
+/** Build an http.response hook event, optionally carrying x-request-id. */
+function responseEvent({ sessionID = "s1", status = 200, requestID, body = "ok" } = {}) {
+  const headers = requestID ? { "x-request-id": requestID } : undefined
+  return { sessionID, response: new Response(body, { status, headers }) }
+}
+
+/** Assert only the pathname of a request URL (host-agnostic check). */
+function assertPathname(request, pathname) {
+  assert.equal(new URL(request.url).pathname, pathname)
+}
+
+/**
+ * Build a fetch stub that routes by URL substring. Values are JSON bodies
+ * (wrapped in jsonResponse) or async functions returning a Response. The "*"
+ * route matches any URL. Unmatched URLs throw.
+ */
+function routeFetch(routes) {
+  return async (url, opts) => {
+    for (const [route, handler] of Object.entries(routes)) {
+      if (route === "*" || url.includes(route)) {
+        return typeof handler === "function" ? handler(url, opts) : jsonResponse(handler)
+      }
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  }
+}
+
+/** Set up a plugin whose fetch records Authorization headers seen on balance lookups. */
+async function setupAuthCapture({ env, balance }) {
+  const authHeaders = []
+  const harness = await setupPlugin({
+    env,
+    models: () => [],
+    fetch: async (url, opts) => {
+      if (url.endsWith("/v1/payments/balance")) {
+        authHeaders.push(opts.headers.Authorization)
+        return jsonResponse({ credit_balance_usdc: balance })
+      }
+      return jsonResponse({ offers: [] })
+    },
+  })
+  return { authHeaders, ...harness }
 }
 
 describe("core.js", () => {
@@ -304,16 +372,12 @@ describe("plugin http.request hook", () => {
     })
 
     for (const endpoint of ["chat/completions", "completions", "responses"]) {
-      const event = {
-        sessionID: "s1",
-        request: new Request(`https://api.surplusintelligence.ai/min95/v1/${endpoint}`, {
-          method: "POST",
-          headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
-          body: JSON.stringify({ model: "test/model", input: "hi" }),
-        }),
-      }
+      const event = requestEvent(`/min95/v1/${endpoint}`, {
+        body: { model: "test/model", input: "hi" },
+        headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+      })
       await hooks.request(event)
-      assert.equal(event.request.url, `https://api.surplusintelligence.ai/min98/v1/${endpoint}`)
+      assert.equal(event.request.url, `${SURPLUS_ORIGIN}/min98/v1/${endpoint}`)
       assert.deepEqual(await event.request.json(), { model: "test/model", input: "hi" })
     }
   })
@@ -347,14 +411,11 @@ describe("plugin http.request hook", () => {
       const { hooks } = await setupPlugin({
         fetch: async () => jsonResponse({ depth: { best_live_discount_pct: pct } }),
       })
-      const originalReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
-        method: "POST",
-        body: JSON.stringify({ model: "test/model" }),
-      })
-      const event = { sessionID: "s1", request: originalReq }
+      const event = requestEvent("/min95/v1/chat/completions", { body: { model: "test/model" } })
+      const originalReq = event.request
       await hooks.request(event)
       assert.equal(event.request, originalReq)
-      assert.equal(new URL(event.request.url).pathname, "/min95/v1/chat/completions")
+      assertPathname(event.request, "/min95/v1/chat/completions")
     }
   })
 
@@ -368,25 +429,16 @@ describe("plugin http.request hook", () => {
     })
 
     for (const body of ["{not-json", JSON.stringify({ model: 123 }), JSON.stringify({ model: "" }), JSON.stringify({})]) {
-      const originalReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
-        method: "POST",
-        body,
-      })
-      const event = { sessionID: "s1", request: originalReq }
+      const event = requestEvent("/min95/v1/chat/completions", { body })
+      const originalReq = event.request
       await hooks.request(event)
       assert.equal(event.request, originalReq)
     }
     assert.equal(fetchCalls, 0)
 
-    const netFailEvent = {
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
-        method: "POST",
-        body: JSON.stringify({ model: "test/model" }),
-      }),
-    }
+    const netFailEvent = requestEvent("/min95/v1/chat/completions", { body: { model: "test/model" } })
     await hooks.request(netFailEvent)
-    assert.equal(new URL(netFailEvent.request.url).pathname, "/min95/v1/chat/completions")
+    assertPathname(netFailEvent.request, "/min95/v1/chat/completions")
     assert.equal(fetchCalls, 1)
   })
 
@@ -407,20 +459,8 @@ describe("plugin http.request hook", () => {
       },
     })
 
-    const req1 = {
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
-        method: "POST",
-        body: JSON.stringify({ model: "m1" }),
-      }),
-    }
-    const req2 = {
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/min95/v1/responses", {
-        method: "POST",
-        body: JSON.stringify({ model: "m1" }),
-      }),
-    }
+    const req1 = requestEvent("/min95/v1/chat/completions", { body: { model: "m1" } })
+    const req2 = requestEvent("/min95/v1/responses", { body: { model: "m1" } })
 
     const p1 = hooks.request(req1)
     const p2 = hooks.request(req2)
@@ -429,34 +469,22 @@ describe("plugin http.request hook", () => {
     releaseFirstFetch()
     await Promise.all([p1, p2])
 
-    assert.equal(new URL(req1.request.url).pathname, "/min97/v1/chat/completions")
-    assert.equal(new URL(req2.request.url).pathname, "/min97/v1/responses")
+    assertPathname(req1.request, "/min97/v1/chat/completions")
+    assertPathname(req2.request, "/min97/v1/responses")
 
     // Within 20s TTL: cache hit
     time += 19_999
-    const req3 = {
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/min95/v1/completions", {
-        method: "POST",
-        body: JSON.stringify({ model: "m1" }),
-      }),
-    }
+    const req3 = requestEvent("/min95/v1/completions", { body: { model: "m1" } })
     await hooks.request(req3)
     assert.equal(floorCalls, 1)
-    assert.equal(new URL(req3.request.url).pathname, "/min97/v1/completions")
+    assertPathname(req3.request, "/min97/v1/completions")
 
     // After 20s TTL: cache expired -> fresh lookup
     time += 1
-    const req4 = {
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/min95/v1/completions", {
-        method: "POST",
-        body: JSON.stringify({ model: "m1" }),
-      }),
-    }
+    const req4 = requestEvent("/min95/v1/completions", { body: { model: "m1" } })
     await hooks.request(req4)
     assert.equal(floorCalls, 2)
-    assert.equal(new URL(req4.request.url).pathname, "/min99/v1/completions")
+    assertPathname(req4.request, "/min99/v1/completions")
   })
 })
 
@@ -471,31 +499,19 @@ describe("plugin http.response hook", () => {
       },
     })
 
-    await hooks.response({
-      sessionID: "s1",
-      response: new Response("err", { status: 500, headers: { "x-request-id": "req-err" } }),
-    })
+    await hooks.response(responseEvent({ status: 500, requestID: "req-err", body: "err" }))
     assert.equal(store.size, 0)
 
-    await hooks.response({
-      sessionID: "s1",
-      response: new Response("ok", { status: 200 }),
-    })
+    await hooks.response(responseEvent({}))
     assert.equal(store.size, 0)
 
-    await hooks.response({
-      sessionID: "s1",
-      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-1" } }),
-    })
+    await hooks.response(responseEvent({ requestID: "req-1" }))
     await flushAsync()
     assert.equal(reconcileCalls, 1)
     assert.equal(store.get("requests/s1/req-1")?.micro, 100)
 
     // Duplicate x-request-id must be idempotent
-    await hooks.response({
-      sessionID: "s1",
-      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-1" } }),
-    })
+    await hooks.response(responseEvent({ requestID: "req-1" }))
     await flushAsync()
     assert.equal(reconcileCalls, 1)
   })
@@ -563,33 +579,23 @@ describe("plugin reconcile & rpc.session", () => {
     assert.deepEqual(attempted, ["req-0-fail"])
   })
 
-  it("handles direct_cost_micro missing vs present, recheck cooldown, finalized status, and max attempts", async () => {
+  it("rechecks missing direct_cost_micro after the 15s cooldown until it arrives", async () => {
     let time = 50_000
     let callNum = 0
     const { store, rpc } = await setupPlugin({
       now: () => time,
       env: { SURPLUS_API_KEY: "env-key" },
-      fetch: async (url) => {
+      fetch: async () => {
         callNum++
-        const id = url.split("/").pop()
-        if (id === "req-delayed-direct") {
-          return jsonResponse(
-            callNum === 1
-              ? { settlement_status: "accrued", buyer_cost_micro: 300, direct_cost_micro: null }
-              : { settlement_status: "accrued", buyer_cost_micro: 300, direct_cost_micro: 900 },
-          )
-        }
-        if (id === "req-finalized-no-direct") {
-          return jsonResponse({ settlement_status: "settled", buyer_cost_micro: 400, direct_cost_micro: null })
-        }
-        if (id === "req-always-no-direct") {
-          return jsonResponse({ settlement_status: "accrued", buyer_cost_micro: 100 })
-        }
-        throw new Error("unexpected id")
+        return jsonResponse(
+          callNum === 1
+            ? { settlement_status: "accrued", buyer_cost_micro: 300, direct_cost_micro: null }
+            : { settlement_status: "accrued", buyer_cost_micro: 300, direct_cost_micro: 900 },
+        )
       },
     })
 
-    // 1. Accrued with missing direct_cost_micro -> rechecked after 15s cooldown -> direct_cost_micro arrives
+    // Accrued with missing direct_cost_micro -> rechecked after 15s cooldown -> direct_cost_micro arrives
     store.set("requests/s1/req-delayed-direct", { requestID: "req-delayed-direct" })
     await rpc.session({ sessionID: "s1" })
     await flushAsync()
@@ -617,14 +623,28 @@ describe("plugin reconcile & rpc.session", () => {
       directChecked: true,
       directAttempts: 2,
     })
+  })
 
-    // 2. Finalized status without direct_cost_micro marks directChecked immediately
+  it("marks directChecked immediately for finalized status without direct_cost_micro", async () => {
+    const { store, rpc } = await setupPlugin({
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async () => jsonResponse({ settlement_status: "settled", buyer_cost_micro: 400, direct_cost_micro: null }),
+    })
+
     store.set("requests/s2/req-finalized-no-direct", { requestID: "req-finalized-no-direct" })
     await rpc.session({ sessionID: "s2" })
     await flushAsync()
     assert.equal(store.get("requests/s2/req-finalized-no-direct")?.directChecked, true)
+  })
 
-    // 3. Accrued without direct_cost_micro stops after MAX_DIRECT_ATTEMPTS (5)
+  it("stops rechecking accrued records without direct_cost_micro after MAX_DIRECT_ATTEMPTS (5)", async () => {
+    let time = 50_000
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async () => jsonResponse({ settlement_status: "accrued", buyer_cost_micro: 100 }),
+    })
+
     store.set("requests/s3/req-always-no-direct", { requestID: "req-always-no-direct" })
     for (let attempt = 1; attempt <= 6; attempt++) {
       time += 20_000
@@ -642,32 +662,24 @@ describe("plugin reconcile & rpc.session", () => {
     })
     let balanceCalls = 0
     const { hooks, store, rpc, cleanup } = await setupPlugin({
-      fetch: async (url) => {
-        if (url.includes("/v1/requests/")) {
+      fetch: routeFetch({
+        "/v1/requests/": async () => {
           await fetchGate
           return jsonResponse({ settlement_status: "settled", buyer_cost_micro: 421, direct_cost_micro: 842 })
-        }
-        if (url.endsWith("/v1/payments/balance")) {
+        },
+        "/v1/payments/balance": async () => {
           balanceCalls++
           return jsonResponse({ credit_balance_usdc: "1000" })
-        }
-        return jsonResponse({ offers: [] })
-      },
-    })
-
-    // Capture credential in s1
-    await hooks.request({
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/v1/models", {
-        headers: { authorization: "Bearer secret-token" },
+        },
+        "/api/markets/": { offers: [] },
       }),
     })
 
+    // Capture credential in s1
+    await hooks.request(authEvent("s1", "secret-token"))
+
     // Trigger reconcile and pause while fetch is in flight
-    await hooks.response({
-      sessionID: "s1",
-      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-inflight" } }),
-    })
+    await hooks.response(responseEvent({ requestID: "req-inflight" }))
     await flushAsync()
 
     // Cleanup before fetch resolves
@@ -710,8 +722,8 @@ describe("plugin marketOffers & rpc.markets", () => {
 
     const { hooks, rpc } = await setupPlugin({
       now: () => time,
-      fetch: async (url) => {
-        if (url.includes("/api/markets/")) {
+      fetch: routeFetch({
+        "/api/markets/": async () => {
           marketFetchCount++
           if (marketFetchCount === 1) await firstGate
           return jsonResponse({
@@ -728,20 +740,12 @@ describe("plugin marketOffers & rpc.markets", () => {
               },
             ],
           })
-        }
-        if (url.endsWith("/v1/payments/balance")) {
-          return jsonResponse({ credit_balance_usdc: "1850000" })
-        }
-        throw new Error(`unexpected ${url}`)
-      },
-    })
-
-    await hooks.request({
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/v1/models", {
-        headers: { authorization: "Bearer test-secret" },
+        },
+        "/v1/payments/balance": { credit_balance_usdc: "1850000" },
       }),
     })
+
+    await hooks.request(authEvent("s1", "test-secret"))
 
     // Concurrent calls deduplicate in-flight market fetch
     const p1 = rpc.markets({ sessionID: "s1" })
@@ -806,17 +810,9 @@ describe("plugin marketOffers & rpc.markets", () => {
   })
 
   it("resolves credentials in priority order: session > SURPLUS_API_KEY > latestCredential", async () => {
-    const authHeaders = []
-    const { hooks, rpc, cleanup } = await setupPlugin({
+    const { hooks, rpc, cleanup, authHeaders } = await setupAuthCapture({
       env: { SURPLUS_API_KEY: "env-key" },
-      models: () => [],
-      fetch: async (url, opts) => {
-        if (url.endsWith("/v1/payments/balance")) {
-          authHeaders.push(opts.headers.Authorization)
-          return jsonResponse({ credit_balance_usdc: "500000" })
-        }
-        return jsonResponse({ offers: [] })
-      },
+      balance: "500000",
     })
 
     // No session key -> uses env SURPLUS_API_KEY
@@ -824,37 +820,16 @@ describe("plugin marketOffers & rpc.markets", () => {
     assert.equal(authHeaders.at(-1), "Bearer env-key")
 
     // Capture session key for s1 -> takes priority over env key
-    await hooks.request({
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/v1/models", {
-        headers: { authorization: "Bearer s1-key" },
-      }),
-    })
+    await hooks.request(authEvent("s1", "s1-key"))
     await rpc.markets({ sessionID: "s1" })
     assert.equal(authHeaders.at(-1), "Bearer s1-key")
     cleanup()
 
     // Without SURPLUS_API_KEY env, latestCredential acts as cross-session fallback
-    const auth2 = []
-    const p2 = await setupPlugin({
-      env: {},
-      models: () => [],
-      fetch: async (url, opts) => {
-        if (url.endsWith("/v1/payments/balance")) {
-          auth2.push(opts.headers.Authorization)
-          return jsonResponse({ credit_balance_usdc: "700000" })
-        }
-        return jsonResponse({ offers: [] })
-      },
-    })
-    await p2.hooks.request({
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/v1/models", {
-        headers: { authorization: "Bearer session-1-key" },
-      }),
-    })
+    const p2 = await setupAuthCapture({ env: {}, balance: "700000" })
+    await p2.hooks.request(authEvent("s1", "session-1-key"))
     const newSessionMarket = await p2.rpc.markets({ sessionID: "s2" })
-    assert.equal(auth2.at(-1), "Bearer session-1-key")
+    assert.equal(p2.authHeaders.at(-1), "Bearer session-1-key")
     assert.equal(newSessionMarket.balance, 700000)
     p2.cleanup()
   })
@@ -877,29 +852,20 @@ describe("plugin marketOffers & rpc.markets", () => {
 
   it("never writes credentials to storage", async () => {
     const { hooks, store, rpc, cleanup } = await setupPlugin({
-      fetch: async (url) => {
-        if (url.includes("/api/markets/")) {
-          return jsonResponse({ depth: { best_live_discount_pct: 98.15 }, offers: [] })
-        }
-        if (url.endsWith("/v1/payments/balance")) {
-          return jsonResponse({ credit_balance_usdc: "100" })
-        }
-        return jsonResponse({ settlement_status: "accrued", buyer_cost_micro: 10, direct_cost_micro: 20 })
-      },
-    })
-
-    await hooks.request({
-      sessionID: "s1",
-      request: new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
-        method: "POST",
-        headers: { authorization: "Bearer super-secret-token" },
-        body: JSON.stringify({ model: "test" }),
+      fetch: routeFetch({
+        "/api/markets/": { depth: { best_live_discount_pct: 98.15 }, offers: [] },
+        "/v1/payments/balance": { credit_balance_usdc: "100" },
+        "/v1/requests/": { settlement_status: "accrued", buyer_cost_micro: 10, direct_cost_micro: 20 },
       }),
     })
-    await hooks.response({
-      sessionID: "s1",
-      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-sec" } }),
-    })
+
+    await hooks.request(
+      requestEvent("/min95/v1/chat/completions", {
+        body: { model: "test" },
+        headers: { authorization: "Bearer super-secret-token" },
+      }),
+    )
+    await hooks.response(responseEvent({ requestID: "req-sec" }))
     await flushAsync()
     await rpc.markets({ sessionID: "s1" })
     assert.equal(JSON.stringify([...store]).includes("super-secret-token"), false)
