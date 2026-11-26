@@ -2,7 +2,8 @@ import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, onCleanup, For } from "solid-js"
 import { SurplusCost } from "./rpc.js"
 import { defaults, sorts, fields, sortRows, rowText } from "./display.js"
-import { mutedColor, errorColor, discountColor, formatSessionCost, formatMarketsHeader, marketFallbackText } from "./tui-format.js"
+import { mutedColor, errorColor, discountColor, formatSessionCost, formatMarketsHeader } from "./tui-format.js"
+import { RPC_TIMEOUT_MS, withTimeout, normalizeSettings, marketFallbackText } from "./tui-helpers.js"
 
 const SESSION_POLL_INTERVAL_MS = 5_000
 const MARKET_POLL_INTERVAL_MS = 60_000
@@ -57,12 +58,12 @@ function startPolling<T>(options: PollingOptions<T>): Refresh {
     const id = ++seq
     busy = true
     try {
-      const result = await invoke(bypassCache)
+      const result = await withTimeout(invoke(bypassCache), RPC_TIMEOUT_MS)
       if (active && id === seq) onSuccess(result)
     } catch {
       if (active && id === seq) onError()
     } finally {
-      if (id === seq) busy = false
+      busy = false
     }
   }
   void refresh({ force: true })
@@ -79,6 +80,7 @@ export default Plugin.define({
   setup(ctx) {
     const rpc = ctx.client.rpc(SurplusCost)
     const [settings, updateSettings] = ctx.storage.store("surplus-display", { initial: defaults })
+    const display = () => normalizeSettings(settings as any)
     let triggerRefresh: (() => Promise<void>) | undefined
 
     ctx.keymap.layer(() => ({
@@ -91,7 +93,7 @@ export default Plugin.define({
           run: async () => {
             const chosen = await ctx.ui.dialog.select({
               title: "Surplus Sort Order",
-              current: settings.sort,
+              current: display().sort,
               options: Object.entries(sorts).map(([value, title]) => ({ value, title })),
             })
             if (chosen) await updateSettings((draft) => { draft.sort = chosen })
@@ -109,12 +111,14 @@ export default Plugin.define({
                 ...(current ? { current } : {}),
                 options: Object.entries(fields).map(([value, title]) => ({
                   value,
-                  title: `${settings[value] ? "☑" : "☐"} ${title}`,
+                  title: `${(display() as any)[value] ? "☑" : "☐"} ${title}`,
                 })),
               })
               if (!chosen || !(chosen in fields)) break
               current = chosen
-              await updateSettings((draft) => { draft[chosen] = !draft[chosen] })
+              await updateSettings((draft) => {
+                ;(draft as any)[chosen] = !(display() as any)[chosen]
+              })
             }
           },
         },
@@ -203,7 +207,7 @@ export default Plugin.define({
 
         const sortedRows = createMemo(() => {
           const m = markets()
-          return m ? sortRows(m.rows, settings.sort) : undefined
+          return m ? sortRows(m.rows, display().sort) : undefined
         })
 
         return (
@@ -212,7 +216,7 @@ export default Plugin.define({
               {formatSessionCost(value(), props.sessionID, sessionError())}
             </text>
             <text fg={mutedColor(ctx.theme)}>
-              {formatMarketsHeader(settings, markets(), marketsError())}
+              {formatMarketsHeader(display(), markets(), marketsError())}
             </text>
             <For
               each={sortedRows()}
@@ -224,7 +228,7 @@ export default Plugin.define({
             >
               {(row) => {
                 const line = createMemo(() => {
-                  const detail = rowText(row, settings, markets()?.balance)
+                  const detail = rowText(row, display(), markets()?.balance)
                   return detail ? `\n${row.model}\n${detail}` : `\n${row.model}`
                 })
                 return <text fg={discountColor(ctx.theme, row.discount)}>{line()}</text>

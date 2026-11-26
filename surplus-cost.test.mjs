@@ -46,7 +46,10 @@ const {
   settledMicro,
   summarize,
 } = await import("./plugins/surplus-cost/core.js")
-const { defaults, sortRows, rowText } = await import("./plugins/surplus-cost/display.js")
+const { defaults, sorts, fields, sortRows, rowText } = await import("./plugins/surplus-cost/display.js")
+const { RPC_TIMEOUT_MS, withTimeout, normalizeSettings, marketFallbackText } = await import(
+  "./plugins/surplus-cost/tui-helpers.js"
+)
 
 const SURPLUS_ORIGIN = "https://api.surplusintelligence.ai"
 
@@ -61,6 +64,44 @@ async function flushAsync() {
   for (let i = 0; i < 6; i++) {
     await new Promise((resolve) => setImmediate(resolve))
   }
+}
+
+/** Minimal JSON-schema-ish validator: objects, arrays, number/string/boolean, required, additionalProperties:false. */
+function validateAgainstSchema(value, schema, path = "$") {
+  const errors = []
+  const fail = (message) => errors.push(`${path}: ${message}`)
+  if (schema.type === "object") {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      fail(`expected object, got ${Array.isArray(value) ? "array" : String(value)}`)
+      return errors
+    }
+    const properties = schema.properties ?? {}
+    for (const key of schema.required ?? []) {
+      if (!(key in value)) fail(`missing required property "${key}"`)
+    }
+    for (const key of Object.keys(value)) {
+      if (!(key in properties)) {
+        if (schema.additionalProperties === false) fail(`unexpected property "${key}" (additionalProperties: false)`)
+        continue
+      }
+      errors.push(...validateAgainstSchema(value[key], properties[key], `${path}.${key}`))
+    }
+  } else if (schema.type === "array") {
+    if (!Array.isArray(value)) {
+      fail(`expected array, got ${String(value)}`)
+      return errors
+    }
+    value.forEach((item, index) => errors.push(...validateAgainstSchema(item, schema.items, `${path}[${index}]`)))
+  } else if (schema.type === "number") {
+    if (typeof value !== "number" || !Number.isFinite(value)) fail(`expected number, got ${String(value)}`)
+  } else if (schema.type === "string") {
+    if (typeof value !== "string") fail(`expected string, got ${String(value)}`)
+  } else if (schema.type === "boolean") {
+    if (typeof value !== "boolean") fail(`expected boolean, got ${String(value)}`)
+  } else {
+    fail(`unsupported schema type ${schema.type}`)
+  }
+  return errors
 }
 
 async function setupPlugin({
@@ -393,14 +434,40 @@ describe("rpc.js", () => {
   it("defines SurplusCost contract shape", () => {
     assert.equal(SurplusCost.id, "surplus-cost")
     assert.deepEqual(SurplusCost.methods.session.input.required, ["sessionID"])
+    assert.deepEqual(SurplusCost.methods.session.output.required, [
+      "micro",
+      "settled",
+      "pending",
+      "directMicro",
+      "comparedMicro",
+      "compared",
+    ])
+    assert.deepEqual(Object.keys(SurplusCost.methods.markets.input.properties).sort(), ["refresh", "sessionID"])
+    assert.deepEqual(SurplusCost.methods.markets.input.required, ["sessionID"])
+    assert.deepEqual(SurplusCost.methods.markets.output.required, ["rows", "updated"])
+    assert.ok("balance" in SurplusCost.methods.markets.output.properties)
+    // Pins: no extra keys, no extra methods, no events. A relaxation here
+    // would let schema-validating clients accept payloads the TUI never reads.
+    for (const scope of ["session", "markets"]) {
+      for (const direction of ["input", "output"]) {
+        assert.equal(SurplusCost.methods[scope][direction].additionalProperties, false)
+      }
+    }
+    assert.deepEqual(SurplusCost.events, {})
+    assert.deepEqual(Object.keys(SurplusCost.methods), ["session", "markets"])
   })
 })
 
 describe("plugin http.request hook", () => {
   it("upgrades /min95/v1/(chat/completions|completions|responses) when floor > 95", async () => {
-    const { hooks } = await setupPlugin({
+    const { hooks, hooks: { requestOpts, responseOpts } } = await setupPlugin({
       fetch: async () => jsonResponse({ depth: { best_live_discount_pct: 98.15 } }),
     })
+
+    // Both hooks must be registered for provider "surplus" only; dropping the
+    // opts would make every provider's traffic flow through this plugin.
+    assert.equal(requestOpts?.providerID, "surplus")
+    assert.equal(responseOpts?.providerID, "surplus")
 
     for (const endpoint of ["chat/completions", "completions", "responses"]) {
       const event = requestEvent(`/min95/v1/${endpoint}`, {
@@ -517,6 +584,69 @@ describe("plugin http.request hook", () => {
     assert.equal(floorCalls, 2)
     assertPathname(req4.request, "/min99/v1/completions")
   })
+
+  it("fails closed to /min95/ on non-thrown lookup failures: HTTP 503 and non-JSON body", async () => {
+    let time = 700_000
+    let call = 0
+    const { hooks } = await setupPlugin({
+      now: () => time,
+      fetch: async () => {
+        call++
+        return call === 1
+          ? new Response("down", { status: 503 })
+          : new Response("<html>not json</html>", { status: 200, headers: { "content-type": "text/html" } })
+      },
+    })
+
+    const makeEvent = () => ({
+      sessionID: "s1",
+      request: new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "fail-model" }),
+      }),
+    })
+
+    // HTTP 503 from the market lookup: lookup ran, routing still fails closed
+    const first = makeEvent()
+    await hooks.request(first)
+    assert.equal(call, 1)
+    assert.equal(new URL(first.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Non-JSON 200 body: json() rejects, also fails closed
+    time += 5_001 // past the 5s negative cache left by the 503
+    const second = makeEvent()
+    await hooks.request(second)
+    assert.equal(call, 2)
+    assert.equal(new URL(second.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Non-JSON failure is negatively cached too: immediate retry does not refetch
+    const third = makeEvent()
+    await hooks.request(third)
+    assert.equal(call, 2)
+    assert.equal(new URL(third.request.url).pathname, "/min95/v1/chat/completions")
+  })
+
+  it("returns early when the request body was already consumed (req.bodyUsed)", async () => {
+    let fetchCalls = 0
+    const { hooks } = await setupPlugin({
+      fetch: async () => {
+        fetchCalls++
+        return jsonResponse({ depth: { best_live_discount_pct: 99 } })
+      },
+    })
+
+    const request = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    await request.text() // consume the stream so req.bodyUsed is true
+    const event = { sessionID: "s1", request }
+    await hooks.request(event)
+
+    assert.equal(event.request, request)
+    assert.equal(new URL(event.request.url).pathname, "/min95/v1/chat/completions")
+    assert.equal(fetchCalls, 0)
+  })
 })
 
 describe("plugin http.response hook", () => {
@@ -581,7 +711,7 @@ describe("plugin reconcile & rpc.session", () => {
     assert.equal(initial.settled, 0)
 
     // Wait for concurrent batch (4 workers, 5 items, ~10ms each)
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await new Promise((resolve) => setTimeout(resolve, 150))
     await flushAsync()
 
     assert.ok(maxConcurrent > 1 && maxConcurrent <= 4, `expected 2..4 concurrent fetches, got ${maxConcurrent}`)
@@ -606,7 +736,7 @@ describe("plugin reconcile & rpc.session", () => {
     // Once 5s backoff expires, failing record IS retried
     time += 1
     await rpc.session({ sessionID: "s1" })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await new Promise((resolve) => setTimeout(resolve, 60))
     assert.deepEqual(attempted, ["req-0-fail"])
   })
 
@@ -743,36 +873,6 @@ describe("plugin reconcile & rpc.session", () => {
 })
 
 describe("plugin failure paths (routing, storage, retries, credentials)", () => {
-  it("pending settlement clears retry state so the next session() retries immediately", async () => {
-    let time = 1_000_000
-    let settlementCalls = 0
-    const { store, rpc } = await setupPlugin({
-      now: () => time,
-      env: { SURPLUS_API_KEY: "env-key" },
-      fetch: async (url) => {
-        if (url.includes("/v1/requests/")) {
-          settlementCalls++
-          return jsonResponse({ settlement_status: "pending", buyer_cost_micro: null })
-        }
-        return jsonResponse({ offers: [] })
-      },
-    })
-    store.set("requests/s1/req-pending", { requestID: "req-pending" })
-
-    const initial = await rpc.session({ sessionID: "s1" })
-    await flushAsync()
-    assert.equal(settlementCalls, 1)
-    assert.equal(initial.pending, 1)
-    // A pending charge is not a zero charge: the record stays untouched
-    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
-
-    // No backoff is recorded for still-pending settlements, so an immediate retry happens
-    await rpc.session({ sessionID: "s1" })
-    await flushAsync()
-    assert.equal(settlementCalls, 2)
-    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
-  })
-
   it("reconcile network rejection leaves the record pending with backoff recorded", async () => {
     let time = 2_000_000
     let settlementCalls = 0
@@ -913,39 +1013,6 @@ describe("plugin failure paths (routing, storage, retries, credentials)", () => 
     await flushAsync()
     assert.equal(store.size, 0)
     assert.equal(settlementCalls, 0)
-  })
-
-  it("fails closed to /min95/ when the market floor lookup is non-OK (503), without caching the failure", async () => {
-    let marketCalls = 0
-    const { hooks } = await setupPlugin({
-      fetch: async (url) => {
-        if (url.includes("/api/markets/")) {
-          marketCalls++
-          return new Response("market unavailable", { status: 503 })
-        }
-        return jsonResponse({ offers: [] })
-      },
-    })
-
-    const originalReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
-      method: "POST",
-      headers: { authorization: "Bearer token" },
-      body: JSON.stringify({ model: "test/model" }),
-    })
-    const event = { sessionID: "s1", request: originalReq }
-    await hooks.request(event)
-    assert.equal(event.request, originalReq)
-    assert.equal(new URL(event.request.url).pathname, "/min95/v1/chat/completions")
-
-    // A failed floor lookup is not cached: the next request retries the market
-    const secondReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({ model: "test/model" }),
-    })
-    const secondEvent = { sessionID: "s1", request: secondReq }
-    await hooks.request(secondEvent)
-    assert.equal(secondEvent.request, secondReq)
-    assert.equal(marketCalls, 2)
   })
 
   it("markets() omits balance when the balance lookup fails or is non-OK (never reports 0)", async () => {
@@ -1210,6 +1277,334 @@ describe("plugin marketOffers & rpc.markets", () => {
     assert.equal(JSON.stringify([...store]).includes("super-secret-token"), false)
     cleanup()
   })
+
+  it("omits the balance key entirely when the balance endpoint returns 503 (never zero)", async () => {
+    const { rpc } = await setupPlugin({
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.endsWith("/v1/payments/balance")) return new Response("down", { status: 503 })
+        return jsonResponse({
+          offers: [
+            {
+              available: true,
+              healthy: true,
+              discount_pct: 95,
+              effective_input_per_1m: 1000,
+              effective_output_per_1m: 2000,
+              provider: "NoBal",
+              trusted: false,
+            },
+          ],
+        })
+      },
+    })
+
+    const result = await rpc.markets({ sessionID: "s1" })
+    assert.equal(Object.hasOwn(result, "balance"), false)
+    assert.equal(result.balance, undefined)
+    // Unavailable balance renders as "?" in the row text, never as 0
+    assert.match(result.rows[0].text, /Est\. In \?M \/ Out \?M/)
+  })
+})
+
+describe("RPC output contract conformance", () => {
+  it("session and markets handler outputs validate against the rpc.js schemas", async () => {
+    const time = 800_000
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      models: () => ({
+        data: [
+          { id: "test", providerID: "surplus", enabled: true },
+          { id: "empty", providerID: "surplus", enabled: true },
+        ],
+      }),
+      fetch: async (url) => {
+        if (url.endsWith("/v1/payments/balance")) {
+          return jsonResponse({ credit_balance_usdc: "1850000" })
+        }
+        if (url.includes("/api/markets/empty")) {
+          return jsonResponse({ offers: [] })
+        }
+        if (url.includes("/api/markets/")) {
+          return jsonResponse({
+            depth: { best_live_discount_pct: 98.15 },
+            volume_24h: { volume_usd: "5000" },
+            offers: [
+              {
+                available: true,
+                healthy: true,
+                discount_pct: 98.15,
+                rank: 1,
+                effective_input_per_1m: 18500,
+                effective_output_per_1m: 92500,
+                provider: "Conform",
+                trusted: true,
+              },
+            ],
+          })
+        }
+        return jsonResponse({ settlement_status: "settled", buyer_cost_micro: 1000, direct_cost_micro: 2500 })
+      },
+    })
+
+    store.set("requests/s1/req-conf", { requestID: "req-conf" })
+    const initial = await rpc.session({ sessionID: "s1" })
+    assert.equal(initial.pending, 1)
+    await flushAsync()
+    // Reconcile is fire-and-forget: the settled summary appears on a later poll
+    const session = await rpc.session({ sessionID: "s1" })
+    const markets = await rpc.markets({ sessionID: "s1" })
+
+    // Sanity: the handlers returned real data, not empty defaults
+    assert.equal(session.settled, 1)
+    assert.equal(session.micro, 1000)
+    assert.equal(markets.balance, 1850000)
+    assert.equal(markets.rows.length, 2)
+
+    // The validator is not vacuous: an extra key is caught when additionalProperties is false
+    assert.ok(validateAgainstSchema({ ...session, extra: 1 }, SurplusCost.methods.session.output).length > 0)
+    assert.ok(validateAgainstSchema({ rows: "nope" }, SurplusCost.methods.markets.output).length > 0)
+
+    // The actual handler outputs must conform, including row keys being a subset
+    // of the schema's row properties (model/text-only rows included).
+    assert.deepEqual(validateAgainstSchema(session, SurplusCost.methods.session.output), [])
+    assert.deepEqual(validateAgainstSchema(markets, SurplusCost.methods.markets.output), [])
+    assert.deepEqual(Object.keys(markets.rows.find((row) => row.discount !== undefined) ?? {}).sort(), [
+      "discount",
+      "input",
+      "model",
+      "output",
+      "provider",
+      "text",
+      "trusted",
+      "volume",
+    ])
+    assert.deepEqual(Object.keys(markets.rows.find((row) => row.discount === undefined) ?? {}).sort(), [
+      "model",
+      "text",
+    ])
+  })
+})
+
+describe("server fixes: settlement backoff, negative floor cache, rankless ties, teardown", () => {
+  it("pending settlement is backed off exponentially and not re-polled every cycle", async () => {
+    let time = 400_000
+    let fetchCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async () => {
+        fetchCalls++
+        return jsonResponse({ settlement_status: "pending", buyer_cost_micro: null })
+      },
+    })
+
+    store.set("requests/s1/req-pending", { requestID: "req-pending" })
+    const first = await rpc.session({ sessionID: "s1" })
+    assert.equal(first.pending, 1)
+    await flushAsync()
+    assert.equal(fetchCalls, 1)
+    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
+
+    // Within the 5s base backoff: no re-fetch despite the record still pending
+    time += 4_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 1)
+
+    // After 5s: retried once, and backoff doubles for the next cycle
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 2)
+
+    time += 5_000 // inside the second (10s) backoff window
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 2)
+
+    time += 5_001 // second window expires
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 3)
+  })
+
+  it("pending record settles on a later retry and then clears its backoff", async () => {
+    let time = 450_000
+    let callNum = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async () => {
+        callNum++
+        return jsonResponse(
+          callNum === 1
+            ? { settlement_status: "pending", buyer_cost_micro: null }
+            : { settlement_status: "settled", buyer_cost_micro: 700, direct_cost_micro: 1400 },
+        )
+      },
+    })
+
+    store.set("requests/s1/req-late", { requestID: "req-late" })
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.deepEqual(store.get("requests/s1/req-late"), { requestID: "req-late" })
+
+    time += 5_001
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.deepEqual(store.get("requests/s1/req-late"), {
+      requestID: "req-late",
+      micro: 700,
+      directMicro: 1400,
+      directChecked: true,
+      directAttempts: 1,
+    })
+
+    // Settled + directChecked: never reconciled again
+    callNum = 0
+    time += 60_000
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(callNum, 0)
+  })
+
+  it("failed floor lookups are negatively cached under a short TTL and still fail closed", async () => {
+    let time = 500_000
+    let fetchCalls = 0
+    const { hooks } = await setupPlugin({
+      now: () => time,
+      fetch: async () => {
+        fetchCalls++
+        throw new Error("market API down")
+      },
+    })
+
+    const makeEvent = () => ({
+      sessionID: "s1",
+      request: new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "down-model" }),
+      }),
+    })
+
+    const first = makeEvent()
+    await hooks.request(first)
+    assert.equal(fetchCalls, 1)
+    assert.equal(new URL(first.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Immediately after: negative cache hit, no refetch, still fails closed
+    const second = makeEvent()
+    await hooks.request(second)
+    assert.equal(fetchCalls, 1)
+    assert.equal(new URL(second.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Past the 5s negative TTL: refetch attempted (and still fails closed)
+    time += 5_001
+    const third = makeEvent()
+    await hooks.request(third)
+    assert.equal(fetchCalls, 2)
+    assert.equal(new URL(third.request.url).pathname, "/min95/v1/chat/completions")
+  })
+
+  it("bestOffer: equal-discount rankless offers are a stable tie; rank beats rankless", () => {
+    const rankless = [
+      { available: true, healthy: true, discount_pct: 96, provider: "a" },
+      { available: true, healthy: true, discount_pct: 96, provider: "b" },
+    ]
+    // NaN comparator would make order unspecified; 0 keeps input order
+    assert.deepEqual(bestOffer({ offers: [...rankless] }).provider, "a")
+    assert.deepEqual(bestOffer({ offers: [...rankless] }).provider, "a")
+
+    const rankedFirst = bestOffer({
+      offers: [
+        { available: true, healthy: true, discount_pct: 96, provider: "rankless" },
+        { available: true, healthy: true, discount_pct: 96, rank: 1, provider: "ranked" },
+      ],
+    })
+    assert.equal(rankedFirst.provider, "ranked")
+  })
+
+  it("teardown clears market cache: markets() after cleanup does not refetch", async () => {
+    let time = 600_000
+    let marketFetchCount = 0
+    const { rpc, cleanup } = await setupPlugin({
+      now: () => time,
+      fetch: async (url) => {
+        if (url.includes("/api/markets/")) {
+          marketFetchCount++
+          return jsonResponse({ offers: [] })
+        }
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+
+    await rpc.markets({ sessionID: "s1" })
+    assert.equal(marketFetchCount, 1)
+
+    cleanup()
+    time += 120_000 // well past the 60s TTL
+    const result = await rpc.markets({ sessionID: "s1" })
+    assert.equal(marketFetchCount, 1)
+    assert.deepEqual(result.rows, [])
+    assert.equal(typeof result.updated, "number")
+  })
+})
+
+describe("tui-helpers.js", () => {
+  it("withTimeout resolves with the promise value and rejects with the promise error", async () => {
+    assert.equal(await withTimeout(Promise.resolve(42), 500), 42)
+    await assert.rejects(
+      withTimeout(Promise.reject(new Error("rpc failure")), 500),
+      (error) => error.message === "rpc failure",
+    )
+    assert.equal(RPC_TIMEOUT_MS, 15_000)
+  })
+
+  it("withTimeout rejects at the timeout when the promise never settles", async () => {
+    const start = performance.now()
+    await assert.rejects(withTimeout(new Promise(() => {}), 20), (error) => error.message === "rpc timeout")
+    assert.ok(performance.now() - start >= 15, "rejection happened at the timeout, not instantly")
+  })
+
+  it("withTimeout clears the timer on both settle paths (no leaked handles)", async () => {
+    const before = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length
+    await withTimeout(Promise.resolve("ok"), 60)
+    await withTimeout(Promise.reject(new Error("x")), 60).catch(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const after = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length
+    assert.equal(after, before)
+  })
+
+  it("normalizeSettings keeps valid persisted settings, fills missing keys from defaults, drops unknown keys", () => {
+    const valid = { sort: "volume", provider: false, trust: true, discount: false, prices: true, estimates: false, balance: true }
+    assert.deepEqual(normalizeSettings(valid), { ...defaults, ...valid })
+    const partial = { sort: "input" }
+    assert.deepEqual(normalizeSettings(partial), { ...defaults, sort: "input" })
+    const unknown = { sort: "discount", bogus: true, provider: true }
+    const result = normalizeSettings(unknown)
+    assert.equal("bogus" in result, false)
+    assert.deepEqual(result, { ...defaults, provider: true })
+    assert.deepEqual(normalizeSettings(undefined), { ...defaults })
+  })
+
+  it("normalizeSettings falls back to the default sort for invalid, unknown, and prototype-chain keys", () => {
+    assert.equal(normalizeSettings({ sort: "toString" }).sort, defaults.sort)
+    assert.equal(normalizeSettings({ sort: "valueOf" }).sort, defaults.sort)
+    assert.equal(normalizeSettings({ sort: "not-a-sort" }).sort, defaults.sort)
+    assert.equal(normalizeSettings({ sort: 123 }).sort, defaults.sort)
+  })
+
+  it("marketFallbackText covers all precedence branches", () => {
+    const markets = (rows) => ({ rows, updated: 1_000 })
+    assert.equal(marketFallbackText(markets([]), undefined, false), "No active session")
+    assert.equal(marketFallbackText(markets([]), "s1", true), "Market data unavailable (stale)")
+    assert.equal(marketFallbackText(undefined, "s1", true), "Market data unavailable (error)")
+    assert.equal(marketFallbackText(markets([]), "s1", false), "No enabled surplus models")
+    assert.equal(marketFallbackText(undefined, "s1", false), "Loading market data")
+    assert.equal(marketFallbackText(markets([{ model: "m", text: "" }]), "s1", false), "Loading market data")
+  })
 })
 
 describe("default plugin export & tui.tsx transpile", () => {
@@ -1244,7 +1639,6 @@ const {
   formatSessionCost,
   formatUpdatedTime,
   formatMarketsHeader,
-  marketFallbackText,
 } = await import("./plugins/surplus-cost/tui-format.js")
 
 describe("tui-format.js: formatSessionCost", () => {
@@ -1355,14 +1749,7 @@ describe("tui-format.js: formatMarketsHeader & formatUpdatedTime", () => {
   })
 })
 
-describe("tui-format.js: marketFallbackText & theme colors", () => {
-  it("covers all four fallback branches", () => {
-    assert.equal(marketFallbackText({ rows: [], updated: 0 }, undefined, true), "No enabled surplus models")
-    assert.equal(marketFallbackText(undefined, undefined, false), "No active session")
-    assert.equal(marketFallbackText(undefined, "s1", true), "Market data unavailable (error)")
-    assert.equal(marketFallbackText(undefined, "s1", false), "Loading market data")
-  })
-
+describe("tui-format.js: theme colors", () => {
   it("discountColor tier boundaries: >95 success, 90-95 warning, <90 error, invalid muted", () => {
     const theme = {
       text: { muted: "muted", error: "err", success: "ok", warning: "warn" },

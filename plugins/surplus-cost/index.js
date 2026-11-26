@@ -5,6 +5,7 @@ import { settledMicro, summarize, validMicro, bestDiscountFloor, bestOffer, form
 const API = "https://api.surplusintelligence.ai/v1/requests/"
 const ORIGIN = "https://api.surplusintelligence.ai"
 const FLOOR_CACHE_TTL_MS = 20000
+const FLOOR_NEGATIVE_TTL_MS = 5000
 const MARKET_CACHE_TTL_MS = 60000
 const RECONCILE_CONCURRENCY = 4
 const RETRY_BASE_MS = 5000
@@ -40,14 +41,23 @@ export function createSurplusCostPlugin(deps = {}) {
         ttlMs: FLOOR_CACHE_TTL_MS,
         now,
         async load(model) {
+          if (closed) return { value: null, cache: false }
           try {
             const market = await fetchFn(`${ORIGIN}/api/markets/${encodeURIComponent(model)}`, {
               signal: AbortSignal.timeout(FLOOR_TIMEOUT_MS),
             })
-            if (!market.ok) return { value: null, cache: false }
-            return { value: bestDiscountFloor(await market.json()), cache: true }
+            if (closed) return { value: null, cache: false }
+            if (!market.ok) {
+              // Negative-cache the failure under a short TTL so a market-API outage
+              // does not add a fresh up-to-3s fetch to every inference request.
+              // Routing still fails closed to /min95/.
+              return { value: null, cache: true, ttlMs: FLOOR_NEGATIVE_TTL_MS }
+            }
+            const floor = bestDiscountFloor(await market.json())
+            if (closed) return { value: null, cache: false }
+            return { value: floor, cache: true }
           } catch {
-            return { value: null, cache: false }
+            return { value: null, cache: !closed, ttlMs: FLOOR_NEGATIVE_TTL_MS }
           }
         },
       })
@@ -56,7 +66,9 @@ export function createSurplusCostPlugin(deps = {}) {
         ttlMs: MARKET_CACHE_TTL_MS,
         now,
         async load() {
+          if (closed) return { value: { rows: [], updated: now() }, cache: false }
           const result = await ctx.model.list()
+          if (closed) return { value: { rows: [], updated: now() }, cache: false }
           const models = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data : []
           const selected = models.filter((model) => model?.providerID === "surplus" && model.enabled !== false)
           let okCount = 0
@@ -74,7 +86,7 @@ export function createSurplusCostPlugin(deps = {}) {
           }))
           const snapshot = { rows, updated: now() }
           // Skip caching when every selected model fetch failed, so a later call retries.
-          return { value: snapshot, cache: selected.length === 0 || okCount > 0 }
+          return { value: snapshot, cache: !closed && (selected.length === 0 || okCount > 0) }
         },
       })
 
@@ -138,7 +150,10 @@ export function createSurplusCostPlugin(deps = {}) {
           const row = await response.json()
           const micro = settledMicro(row)
           if (micro === null) {
-            retryState.delete(record.key)
+            // Settlement is still pending (or the charge is not yet trustworthy).
+            // Keep the record pending but back off exponentially: without this the
+            // 5s UI poll would re-fetch every pending record on every cycle.
+            recordFailure(record.key)
             return
           }
           const directMicro = validMicro(row.direct_cost_micro)
@@ -258,6 +273,7 @@ export function createSurplusCostPlugin(deps = {}) {
         retryState.clear()
         floorCache.clear()
         marketCache.clear()
+        inflight.clear()
       }
     },
   }

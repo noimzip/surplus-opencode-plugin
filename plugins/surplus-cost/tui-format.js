@@ -3,6 +3,7 @@
 // original tui.tsx implementations.
 
 import { defaults, sorts, validDiscount } from "./display.js"
+import { marketFallbackText } from "./tui-helpers.js"
 
 const MICRO_PER_USD = 1_000_000
 
@@ -70,13 +71,6 @@ function formatMarketsHeader(settings, markets, marketsError) {
   }
   if (settings.estimates) lines.push("Est. assumes all-in or all-out")
   return lines.join("\n")
-}
-
-function marketFallbackText(markets, sessionID, marketsError) {
-  if (markets && markets.rows.length === 0) return "No enabled surplus models"
-  if (!sessionID) return "No active session"
-  if (marketsError) return "Market data unavailable (error)"
-  return "Loading market data"
 }
 
 export {

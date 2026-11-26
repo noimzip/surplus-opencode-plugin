@@ -37,6 +37,11 @@ export function bestDiscountFloor(market) {
     : null
 }
 
+function finiteRank(offer) {
+  const value = offer?.rank
+  return typeof value === "number" && Number.isFinite(value) ? value : null
+}
+
 export function bestOffer(market) {
   if (!Array.isArray(market?.offers)) return null
   const eligible = market.offers.filter(
@@ -49,7 +54,17 @@ export function bestOffer(market) {
       offer.discount_pct >= 0 &&
       offer.discount_pct <= 100
   )
-  eligible.sort((a, b) => b.discount_pct - a.discount_pct || (a.rank ?? Infinity) - (b.rank ?? Infinity))
+  eligible.sort((a, b) => {
+    const byDiscount = b.discount_pct - a.discount_pct
+    if (byDiscount !== 0) return byDiscount
+    const ar = finiteRank(a)
+    const br = finiteRank(b)
+    // Rankless offers tie at 0 (never NaN); a concrete rank beats a missing one.
+    if (ar === null && br === null) return 0
+    if (ar === null) return 1
+    if (br === null) return -1
+    return ar - br
+  })
   const offer = eligible[0]
   if (!offer) return null
   return {
@@ -101,23 +116,23 @@ export function formatMarketRows(rows, balance) {
 }
 
 // Shared TTL cache with in-flight request deduplication. `load(key)` resolves
-// to `{ value, cache }`: the value is always returned to the caller, but it is
-// only stored in the cache when `cache` is true, so failed lookups (which must
-// be retried on the next call) are never served stale. `refresh: true`
-// bypasses both the cached entry and in-flight deduplication.
+// to `{ value, cache, ttlMs? }`: the value is always returned to the caller,
+// and it is stored in the cache when `cache` is true (using optional per-entry
+// `ttlMs` override, e.g. for short negative caching). `refresh: true` bypasses
+// both the cached entry and in-flight deduplication.
 export function createTtlCache({ ttlMs, now, load }) {
   const cache = new Map()
   const inflight = new Map()
   async function lookup(key, { refresh = false } = {}) {
     if (!refresh) {
       const cached = cache.get(key)
-      if (cached && now() - cached.updated < ttlMs) return cached.value
+      if (cached && now() - cached.updated < cached.ttlMs) return cached.value
       const existing = inflight.get(key)
       if (existing) return existing
     }
     const promise = (async () => {
-      const { value, cache: cacheable } = await load(key)
-      if (cacheable) cache.set(key, { value, updated: now() })
+      const { value, cache: cacheable, ttlMs: entryTtlMs } = await load(key)
+      if (cacheable) cache.set(key, { value, updated: now(), ttlMs: entryTtlMs ?? ttlMs })
       return value
     })()
     inflight.set(key, promise)
