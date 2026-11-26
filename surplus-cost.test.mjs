@@ -47,6 +47,9 @@ const {
   summarize,
 } = await import("./plugins/surplus-cost/core.js")
 const { defaults, sorts, fields, sortRows, rowText } = await import("./plugins/surplus-cost/display.js")
+const { RPC_TIMEOUT_MS, withTimeout, normalizeSettings, marketFallbackText } = await import(
+  "./plugins/surplus-cost/tui-helpers.js"
+)
 
 function jsonResponse(body, { status = 200, headers = {} } = {}) {
   return new Response(JSON.stringify(body), {
@@ -1292,6 +1295,61 @@ describe("server fixes: settlement backoff, negative floor cache, rankless ties,
     assert.equal(marketFetchCount, 1)
     assert.deepEqual(result.rows, [])
     assert.equal(typeof result.updated, "number")
+  })
+})
+
+describe("tui-helpers.js", () => {
+  it("withTimeout resolves with the promise value and rejects with the promise error", async () => {
+    assert.equal(await withTimeout(Promise.resolve(42), 500), 42)
+    await assert.rejects(
+      withTimeout(Promise.reject(new Error("rpc failure")), 500),
+      (error) => error.message === "rpc failure",
+    )
+    assert.equal(RPC_TIMEOUT_MS, 15_000)
+  })
+
+  it("withTimeout rejects at the timeout when the promise never settles", async () => {
+    const start = performance.now()
+    await assert.rejects(withTimeout(new Promise(() => {}), 20), (error) => error.message === "rpc timeout")
+    assert.ok(performance.now() - start >= 15, "rejection happened at the timeout, not instantly")
+  })
+
+  it("withTimeout clears the timer on both settle paths (no leaked handles)", async () => {
+    const before = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length
+    await withTimeout(Promise.resolve("ok"), 60)
+    await withTimeout(Promise.reject(new Error("x")), 60).catch(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const after = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length
+    assert.equal(after, before)
+  })
+
+  it("normalizeSettings keeps valid persisted settings, fills missing keys from defaults, drops unknown keys", () => {
+    const valid = { sort: "volume", provider: false, trust: true, discount: false, prices: true, estimates: false, balance: true }
+    assert.deepEqual(normalizeSettings(valid), { ...defaults, ...valid })
+    const partial = { sort: "input" }
+    assert.deepEqual(normalizeSettings(partial), { ...defaults, sort: "input" })
+    const unknown = { sort: "discount", bogus: true, provider: true }
+    const result = normalizeSettings(unknown)
+    assert.equal("bogus" in result, false)
+    assert.deepEqual(result, { ...defaults, provider: true })
+    assert.deepEqual(normalizeSettings(undefined), { ...defaults })
+  })
+
+  it("normalizeSettings falls back to the default sort for invalid, unknown, and prototype-chain keys", () => {
+    assert.equal(normalizeSettings({ sort: "toString" }).sort, defaults.sort)
+    assert.equal(normalizeSettings({ sort: "valueOf" }).sort, defaults.sort)
+    assert.equal(normalizeSettings({ sort: "not-a-sort" }).sort, defaults.sort)
+    assert.equal(normalizeSettings({ sort: 123 }).sort, defaults.sort)
+  })
+
+  it("marketFallbackText covers all precedence branches", () => {
+    const markets = (rows) => ({ rows, updated: 1_000 })
+    assert.equal(marketFallbackText(markets([]), undefined, false), "No active session")
+    assert.equal(marketFallbackText(markets([]), "s1", true), "Market data unavailable (stale)")
+    assert.equal(marketFallbackText(undefined, "s1", true), "Market data unavailable (error)")
+    assert.equal(marketFallbackText(markets([]), "s1", false), "No enabled surplus models")
+    assert.equal(marketFallbackText(undefined, "s1", false), "Loading market data")
+    assert.equal(marketFallbackText(markets([{ model: "m", text: "" }]), "s1", false), "Loading market data")
   })
 })
 
