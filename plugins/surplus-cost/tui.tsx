@@ -2,33 +2,7 @@ import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, onCleanup, For } from "solid-js"
 import { SurplusCost } from "./rpc.js"
 import { defaults, sorts, fields, sortRows, rowText } from "./display.js"
-
-const RPC_TIMEOUT_MS = 15_000
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("rpc timeout")), ms)
-    promise.then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        clearTimeout(timer)
-        reject(error)
-      },
-    )
-  })
-}
-
-function normalizeSettings(raw: any): typeof defaults {
-  const out: any = { ...defaults }
-  if (typeof raw?.sort === "string" && Object.hasOwn(sorts, raw.sort)) out.sort = raw.sort
-  for (const key of Object.keys(fields)) {
-    if (typeof raw?.[key] === "boolean") out[key] = raw[key]
-  }
-  return out
-}
+import { RPC_TIMEOUT_MS, withTimeout, normalizeSettings, marketFallbackText } from "./tui-helpers.js"
 
 type SessionValue = {
   micro: number
@@ -120,13 +94,6 @@ function formatMarketsHeader(settings: typeof defaults, markets: MarketData | un
   }
   if (settings.estimates) lines.push("Est. assumes all-in or all-out")
   return lines.join("\n")
-}
-
-function marketFallbackText(markets: MarketData | undefined, sessionID: string | undefined, marketsError: boolean) {
-  if (!sessionID) return "No active session"
-  if (marketsError) return markets ? "Market data unavailable (stale)" : "Market data unavailable (error)"
-  if (markets && markets.rows.length === 0) return "No enabled surplus models"
-  return "Loading market data"
 }
 
 export default Plugin.define({
