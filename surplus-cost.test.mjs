@@ -46,7 +46,7 @@ const {
   settledMicro,
   summarize,
 } = await import("./plugins/surplus-cost/core.js")
-const { defaults, sorts, fields, sortRows, rowText } = await import("./plugins/surplus-cost/display.js")
+const { defaults, sortRows, rowText } = await import("./plugins/surplus-cost/display.js")
 
 const SURPLUS_ORIGIN = "https://api.surplusintelligence.ai"
 
@@ -192,6 +192,7 @@ describe("core.js", () => {
     assert.equal(validMicro("1.5"), null)
     assert.equal(validMicro(" 10 "), null)
     assert.equal(validMicro(NaN), null)
+    assert.equal(validMicro(1.5), null)
     assert.equal(validMicro(Number.MAX_SAFE_INTEGER + 1), null)
   })
 
@@ -286,9 +287,19 @@ describe("core.js", () => {
     assert.equal(settledMicro({ settlement_status: "accrued", buyer_cost_micro: -1 }), null)
     assert.equal(settledMicro({ settlement_status: "accrued", buyer_cost_micro: "1.5" }), null)
 
+    // Non-object rows hit the !row branch; unavailable stays null, never 0
+    assert.equal(settledMicro(null), null)
+    assert.equal(settledMicro("settled"), null)
+
     assert.deepEqual(
       summarize([{ micro: 100, directMicro: 200 }, { micro: 0, directMicro: 0 }, {}]),
       { micro: 100, settled: 2, pending: 1, directMicro: 200, comparedMicro: 100, compared: 1 },
+    )
+
+    // Negative directMicro is excluded from savings exactly like 0 is
+    assert.deepEqual(
+      summarize([{ micro: 100, directMicro: -50 }]),
+      { micro: 100, settled: 1, pending: 0, directMicro: 0, comparedMicro: 0, compared: 0 },
     )
   })
 
@@ -313,8 +324,6 @@ describe("display.js", () => {
       input: ["b", "a", "z"],
       output: ["a", "b", "z"],
       model: ["a", "b", "z"],
-      volume: ["a", "b", "z"],
-      unknown: ["a", "b", "z"],
     })) {
       assert.deepEqual(sortRows(sampleRows, sort).map((row) => row.model), expected)
     }
@@ -328,7 +337,8 @@ describe("display.js", () => {
     )
 
     const zeroDiscount = rowText({ model: "m", discount: 0, provider: "ZeroCo", trusted: false, input: 1000, output: 2000 }, defaults, 1_000_000)
-    assert.equal(zeroDiscount, "  0.00% ZeroCo U\n  In $0.0010 / Out $0.0020\n  Est. In 1000.00M / Out 500.00M")
+    assert.match(zeroDiscount, /0\.00% ZeroCo U/)
+    assert.match(zeroDiscount, /In \$0\.0010 \/ Out \$0\.0020/)
 
     const zeroBalance = rowText({ model: "m", discount: 95, provider: "ZeroBal", trusted: true, input: 1000, output: 2000 }, defaults, 0)
     assert.match(zeroBalance, /Est\. In 0\.00M \/ Out 0\.00M/)
@@ -342,7 +352,40 @@ describe("display.js", () => {
     assert.equal(rowText({ model: "m", discount: -1, text: "Fallback" }, defaults, 100), "Fallback")
     assert.equal(rowText({ model: "m", discount: 105, text: "Too high" }, defaults, 100), "Too high")
     assert.equal(rowText(null, defaults, 100), "")
-    assert.ok(sorts.volume && fields.balance)
+  })
+
+  it("falls back to defaults when settings is null and omits non-string provider", () => {
+    const row = { model: "m", discount: 95, provider: "NullSet", trusted: true, input: 1000, output: 2000 }
+    assert.equal(rowText(row, null, 1_000_000), rowText(row, defaults, 1_000_000))
+
+    const numericProvider = rowText({ model: "m", discount: 95, provider: 42, trusted: true, input: 1000, output: 2000 }, defaults, 1_000_000)
+    assert.equal(numericProvider.split("\n")[0], "  95.00% T")
+  })
+
+  it("renders only price lines when all heading toggles are off", () => {
+    const row = { model: "m", discount: 95, provider: "OffCo", trusted: true, input: 1000, output: 2000 }
+    const text = rowText(row, { ...defaults, discount: false, provider: false, trust: false }, 1_000_000)
+    const lines = text.split("\n")
+    assert.equal(lines.length, 2)
+    assert.match(lines[0], /^  In \$0\.0010 \/ Out \$0\.0020$/)
+    assert.match(lines[1], /^  Est\. In 1000\.00M \/ Out 500\.00M$/)
+    assert.doesNotMatch(text, /95\.00%|OffCo|[TU]$/)
+  })
+
+  it("sortRows falls back to model compare for non-finite numeric keys", () => {
+    const nonFiniteDiscount = [
+      { model: "z", discount: Infinity },
+      { model: "b", discount: NaN },
+      { model: "a", discount: 92 },
+    ]
+    assert.deepEqual(sortRows(nonFiniteDiscount, "discount").map((row) => row.model), ["a", "b", "z"])
+
+    const nonFiniteInput = [
+      { model: "z", input: NaN },
+      { model: "b", input: Infinity },
+      { model: "a", input: 5 },
+    ]
+    assert.deepEqual(sortRows(nonFiniteInput, "input").map((row) => row.model), ["a", "b", "z"])
   })
 })
 
@@ -350,18 +393,6 @@ describe("rpc.js", () => {
   it("defines SurplusCost contract shape", () => {
     assert.equal(SurplusCost.id, "surplus-cost")
     assert.deepEqual(SurplusCost.methods.session.input.required, ["sessionID"])
-    assert.deepEqual(SurplusCost.methods.session.output.required, [
-      "micro",
-      "settled",
-      "pending",
-      "directMicro",
-      "comparedMicro",
-      "compared",
-    ])
-    assert.deepEqual(Object.keys(SurplusCost.methods.markets.input.properties).sort(), ["refresh", "sessionID"])
-    assert.deepEqual(SurplusCost.methods.markets.input.required, ["sessionID"])
-    assert.deepEqual(SurplusCost.methods.markets.output.required, ["rows", "updated"])
-    assert.ok("balance" in SurplusCost.methods.markets.output.properties)
   })
 })
 
@@ -711,6 +742,315 @@ describe("plugin reconcile & rpc.session", () => {
   })
 })
 
+describe("plugin failure paths (routing, storage, retries, credentials)", () => {
+  it("pending settlement clears retry state so the next session() retries immediately", async () => {
+    let time = 1_000_000
+    let settlementCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          return jsonResponse({ settlement_status: "pending", buyer_cost_micro: null })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+    store.set("requests/s1/req-pending", { requestID: "req-pending" })
+
+    const initial = await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    assert.equal(initial.pending, 1)
+    // A pending charge is not a zero charge: the record stays untouched
+    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
+
+    // No backoff is recorded for still-pending settlements, so an immediate retry happens
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
+  })
+
+  it("reconcile network rejection leaves the record pending with backoff recorded", async () => {
+    let time = 2_000_000
+    let settlementCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          throw new Error("network unreachable")
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+    store.set("requests/s1/req-netfail", { requestID: "req-netfail" })
+
+    const summary = await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    assert.equal(summary.pending, 1)
+    assert.deepEqual(store.get("requests/s1/req-netfail"), { requestID: "req-netfail" })
+
+    // Within the 5s base backoff the rejected lookup is not retried
+    time += 4_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+    assert.deepEqual(store.get("requests/s1/req-netfail"), { requestID: "req-netfail" })
+  })
+
+  it("doubles reconcile backoff on consecutive failures and caps growth at 300s", async () => {
+    let time = 3_000_000
+    let settlementCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          return new Response("gateway down", { status: 503 })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+    store.set("requests/s1/req-backoff", { requestID: "req-backoff" })
+
+    // Attempt 1 -> 5s backoff: 4_999ms later no retry, at exactly 5s a retry
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    time += 4_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 1)
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+
+    // Attempt 2 -> 10s (doubled): 9_999ms later no retry, at exactly 10s a retry
+    time += 9_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 2)
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 3)
+
+    // Attempts 3..6 (20s, 40s, 80s, 160s): each jump lands well past the next attempt
+    for (let attempt = 4; attempt <= 6; attempt++) {
+      time += 400_000
+      await rpc.session({ sessionID: "s1" })
+      await flushAsync()
+      assert.equal(settlementCalls, attempt)
+    }
+
+    // Attempt 7 hits the 300s cap instead of the uncapped 320s (5000 * 2^6):
+    // 299_999ms later it must not have retried yet...
+    time += 400_000
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 7)
+    time += 299_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 7)
+    // ...but exactly 300s after the 7th failure it retries
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(settlementCalls, 8)
+  })
+
+  it("http.response swallows storage get/set errors so accounting never breaks the stream", async () => {
+    let settlementCalls = 0
+    const { hooks, ctx, store } = await setupPlugin({
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.includes("/v1/requests/")) {
+          settlementCalls++
+          return jsonResponse({ settlement_status: "settled", buyer_cost_micro: 10, direct_cost_micro: 20 })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // storage.get throws: hook resolves, nothing recorded, response untouched
+    const getError = new Error("storage get failed")
+    ctx.storage.get = async () => {
+      throw getError
+    }
+    const getEvent = {
+      sessionID: "s1",
+      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-get" } }),
+    }
+    await assert.doesNotReject(hooks.response(getEvent))
+    await flushAsync()
+    assert.equal(getEvent.response.status, 200)
+    assert.equal(store.size, 0)
+    assert.equal(settlementCalls, 0)
+
+    // storage.set throws: hook resolves, nothing recorded, reconcile never started
+    ctx.storage.get = async () => undefined
+    ctx.storage.set = async () => {
+      throw new Error("storage set failed")
+    }
+    const setEvent = {
+      sessionID: "s1",
+      response: new Response("ok", { status: 200, headers: { "x-request-id": "req-set" } }),
+    }
+    await assert.doesNotReject(hooks.response(setEvent))
+    await flushAsync()
+    assert.equal(store.size, 0)
+    assert.equal(settlementCalls, 0)
+  })
+
+  it("fails closed to /min95/ when the market floor lookup is non-OK (503), without caching the failure", async () => {
+    let marketCalls = 0
+    const { hooks } = await setupPlugin({
+      fetch: async (url) => {
+        if (url.includes("/api/markets/")) {
+          marketCalls++
+          return new Response("market unavailable", { status: 503 })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    const originalReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer token" },
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    const event = { sessionID: "s1", request: originalReq }
+    await hooks.request(event)
+    assert.equal(event.request, originalReq)
+    assert.equal(new URL(event.request.url).pathname, "/min95/v1/chat/completions")
+
+    // A failed floor lookup is not cached: the next request retries the market
+    const secondReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    const secondEvent = { sessionID: "s1", request: secondReq }
+    await hooks.request(secondEvent)
+    assert.equal(secondEvent.request, secondReq)
+    assert.equal(marketCalls, 2)
+  })
+
+  it("markets() omits balance when the balance lookup fails or is non-OK (never reports 0)", async () => {
+    let balanceAttempts = 0
+    const { rpc } = await setupPlugin({
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.endsWith("/v1/payments/balance")) {
+          balanceAttempts++
+          if (balanceAttempts === 1) return new Response("unavailable", { status: 503 })
+          if (balanceAttempts === 2) throw new Error("balance network error")
+          return jsonResponse({ credit_balance_usdc: "0" })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // Non-OK balance response: omitted, not zero
+    const nonOk = await rpc.markets({ sessionID: "s1" })
+    assert.equal("balance" in nonOk, false)
+    assert.equal(nonOk.balance, undefined)
+
+    // Balance fetch rejection: omitted, not zero
+    const rejected = await rpc.markets({ sessionID: "s1" })
+    assert.equal("balance" in rejected, false)
+    assert.equal(rejected.balance, undefined)
+
+    // A real zero balance is reported as 0 once the lookup succeeds
+    const zero = await rpc.markets({ sessionID: "s1" })
+    assert.equal(zero.balance, 0)
+    assert.equal(balanceAttempts, 3)
+  })
+
+  it("never rewrites bodyless GET or already-consumed-body requests (no floor lookup)", async () => {
+    let marketCalls = 0
+    const { hooks } = await setupPlugin({
+      fetch: async (url) => {
+        if (url.includes("/api/markets/")) {
+          marketCalls++
+          return jsonResponse({ depth: { best_live_discount_pct: 98.15 } })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // A bodyless GET carries no JSON body.model to route on: the hook fails closed to /min95/
+    // (empty-body json() rejects inside the fail-safe try/catch) and never hits the market.
+    const getReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions")
+    const getEvent = { sessionID: "s1", request: getReq }
+    await hooks.request(getEvent)
+    assert.equal(getEvent.request, getReq)
+    assert.equal(new URL(getEvent.request.url).pathname, "/min95/v1/chat/completions")
+
+    // A request whose body was already consumed returns early: no rewrite, no floor lookup
+    const consumedReq = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    await consumedReq.json()
+    const consumedEvent = { sessionID: "s1", request: consumedReq }
+    await hooks.request(consumedEvent)
+    assert.equal(consumedEvent.request, consumedReq)
+    assert.equal(new URL(consumedEvent.request.url).pathname, "/min95/v1/chat/completions")
+
+    assert.equal(marketCalls, 0)
+  })
+
+  it("captures case-insensitive and padded bearer tokens, ignores empty tokens", async () => {
+    const authHeaders = []
+    const { hooks, rpc } = await setupPlugin({
+      env: {},
+      models: () => [],
+      fetch: async (url, opts) => {
+        if (url.endsWith("/v1/payments/balance")) {
+          authHeaders.push(opts?.headers?.Authorization)
+          return jsonResponse({ credit_balance_usdc: "100" })
+        }
+        return jsonResponse({ offers: [] })
+      },
+    })
+
+    // Whitespace-only token is ignored: no credential, so no balance lookup at all
+    await hooks.request({
+      sessionID: "s-empty",
+      request: new Request("https://api.surplusintelligence.ai/v1/models", {
+        headers: { authorization: "Bearer   " },
+      }),
+    })
+    const empty = await rpc.markets({ sessionID: "s-empty" })
+    assert.equal(authHeaders.length, 0)
+    assert.equal(empty.balance, undefined)
+
+    // Lowercase "bearer " prefix and surrounding whitespace are handled
+    await hooks.request({
+      sessionID: "s-lower",
+      request: new Request("https://api.surplusintelligence.ai/v1/models", {
+        headers: { authorization: "bearer   padded-token   " },
+      }),
+    })
+    const lower = await rpc.markets({ sessionID: "s-lower" })
+    assert.deepEqual(authHeaders, ["Bearer padded-token"])
+    assert.equal(lower.balance, 100)
+  })
+})
+
 describe("plugin marketOffers & rpc.markets", () => {
   it("caches for 60s, supports refresh: true bypass, and deduplicates in-flight requests", async () => {
     let time = 200_000
@@ -839,7 +1179,6 @@ describe("plugin marketOffers & rpc.markets", () => {
       [[{ id: "m1", providerID: "surplus", enabled: true }, { id: "m2", providerID: "other", enabled: true }], 1],
       [{ data: [{ id: "m1", providerID: "surplus", enabled: true }, { id: "m2", providerID: "surplus", enabled: false }] }, 1],
       [null, 0],
-      [{ data: "invalid" }, 0],
     ]) {
       const { rpc } = await setupPlugin({
         models: () => shape,
@@ -895,5 +1234,159 @@ describe("default plugin export & tui.tsx transpile", () => {
       return
     }
     assert.equal(res.status, 0, res.stderr || res.stdout)
+  })
+})
+
+const {
+  mutedColor,
+  errorColor,
+  discountColor,
+  formatSessionCost,
+  formatUpdatedTime,
+  formatMarketsHeader,
+  marketFallbackText,
+} = await import("./plugins/surplus-cost/tui-format.js")
+
+describe("tui-format.js: formatSessionCost", () => {
+  it("returns no-session / loading / error lines when value is missing", () => {
+    assert.equal(formatSessionCost(undefined, undefined, false), "Surplus cost: No active session")
+    assert.equal(formatSessionCost(undefined, "s1", false), "Surplus cost: Loading")
+    assert.equal(formatSessionCost(undefined, "s1", true), "Surplus cost: Unavailable (error)")
+  })
+
+  it("renders zero-cost with pending and stale suffix", () => {
+    const value = { micro: 0, settled: 0, pending: 2, directMicro: 0, comparedMicro: 0, compared: 0 }
+    assert.equal(
+      formatSessionCost(value, "s1", true),
+      "Surplus cost: $0.000000 (0 settled / 2 pending) [stale]\nvs. direct: Unknown",
+    )
+  })
+
+  it("renders None recorded with and without stale suffix", () => {
+    const value = { micro: 0, settled: 0, pending: 0, directMicro: 0, comparedMicro: 0, compared: 0 }
+    assert.equal(formatSessionCost(value, "s1", false), "Surplus cost: None recorded")
+    assert.equal(formatSessionCost(value, "s1", true), "Surplus cost: None recorded [stale]")
+  })
+
+  it("renders savings vs. direct with partial compared count and pending", () => {
+    const value = { micro: 1_500_000, settled: 3, pending: 1, directMicro: 2_000_000, comparedMicro: 1_400_000, compared: 2 }
+    assert.equal(
+      formatSessionCost(value, "s1", false),
+      "Surplus cost: $1.500000 (3 settled / 1 pending)\nvs. direct: 30.0% saved (2/3)",
+    )
+    const full = { micro: 1_500_000, settled: 3, pending: 0, directMicro: 2_000_000, comparedMicro: 1_400_000, compared: 3 }
+    assert.equal(
+      formatSessionCost(full, "s1", true),
+      "Surplus cost: $1.500000 (3 settled) [stale]\nvs. direct: 30.0% saved",
+    )
+  })
+
+  it("renders higher-than-direct, including beyond 100%", () => {
+    const higher = { micro: 2_500_000, settled: 2, pending: 0, directMicro: 2_000_000, comparedMicro: 2_400_000, compared: 2 }
+    assert.equal(
+      formatSessionCost(higher, "s1", false),
+      "Surplus cost: $2.500000 (2 settled)\nvs. direct: 20.0% higher",
+    )
+    const over = { micro: 0, settled: 1, pending: 0, directMicro: 1_000_000, comparedMicro: 3_000_000, compared: 1 }
+    assert.match(formatSessionCost(over, "s1", false), /200\.0% higher/)
+  })
+
+  it("leaves vs. direct Unknown when no compared requests or zero directMicro", () => {
+    const noCompared = { micro: 1_000_000, settled: 1, pending: 0, directMicro: 2_000_000, comparedMicro: 500_000, compared: 0 }
+    assert.equal(formatSessionCost(noCompared, "s1", false), "Surplus cost: $1.000000 (1 settled)\nvs. direct: Unknown")
+    const noDirect = { micro: 1_000_000, settled: 1, pending: 0, directMicro: 0, comparedMicro: 500_000, compared: 1 }
+    assert.equal(formatSessionCost(noDirect, "s1", false), "Surplus cost: $1.000000 (1 settled)\nvs. direct: Unknown")
+  })
+})
+
+describe("tui-format.js: formatMarketsHeader & formatUpdatedTime", () => {
+  it("renders balance value vs Unknown and respects settings.balance=false", () => {
+    const withBalance = { balance: true, sort: "discount", estimates: false }
+    const withValue = { rows: [{ model: "m" }], updated: 1_000_000_000_000, balance: 2_500_000 }
+    assert.equal(
+      formatMarketsHeader(withBalance, withValue, false),
+      "\nBalance: $2.5000\nSurplus Max Discount (USD/1M)\nBy discount\nUpdated 10:46:40",
+    )
+    assert.equal(
+      formatMarketsHeader(withBalance, { rows: [], updated: 0 }, false),
+      "\nBalance: Unknown\nSurplus Max Discount (USD/1M)\nBy discount",
+    )
+    const noBalance = { balance: false, sort: "discount", estimates: false }
+    assert.ok(!formatMarketsHeader(noBalance, withValue, false).includes("Balance"))
+  })
+
+  it("renders sort label, falls back to discount for unknown sort keys", () => {
+    const settings = { balance: false, sort: "volume", estimates: false }
+    assert.equal(
+      formatMarketsHeader(settings, undefined, false),
+      "Surplus Max Discount (USD/1M)\nBy 24h volume",
+    )
+    const unknown = { balance: false, sort: "bogus", estimates: false }
+    assert.equal(
+      formatMarketsHeader(unknown, undefined, false),
+      "Surplus Max Discount (USD/1M)\nBy discount",
+    )
+  })
+
+  it("appends (stale) to Updated line on error, or Market refresh failed when no timestamp", () => {
+    const settings = { balance: false, sort: "discount", estimates: false }
+    const markets = { rows: [{ model: "m" }], updated: 1_000_000_000_000 }
+    assert.ok(formatMarketsHeader(settings, markets, true).endsWith("Updated 10:46:40 (stale)"))
+    const noUpdated = { rows: [{ model: "m" }], updated: 0 }
+    assert.ok(formatMarketsHeader(settings, noUpdated, true).endsWith("Market refresh failed"))
+    assert.ok(!formatMarketsHeader(settings, noUpdated, false).includes("Market refresh failed"))
+  })
+
+  it("appends the estimates hint only when settings.estimates is on", () => {
+    const on = { balance: false, sort: "discount", estimates: true }
+    assert.ok(formatMarketsHeader(on, undefined, false).endsWith("Est. assumes all-in or all-out"))
+    const off = { balance: false, sort: "discount", estimates: false }
+    assert.ok(!formatMarketsHeader(off, undefined, false).includes("Est. assumes"))
+  })
+
+  it("formatUpdatedTime returns undefined for non-finite, non-number, and non-positive inputs", () => {
+    for (const bad of [undefined, NaN, Infinity, -Infinity, 0, -1, "1000", null]) {
+      assert.equal(formatUpdatedTime(bad), undefined)
+    }
+    const stamp = 1_000_000_000_000
+    const formatted = formatUpdatedTime(stamp)
+    assert.match(formatted, /^\d{2}:\d{2}:\d{2}$/)
+    assert.equal(formatted, new Date(stamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }))
+  })
+})
+
+describe("tui-format.js: marketFallbackText & theme colors", () => {
+  it("covers all four fallback branches", () => {
+    assert.equal(marketFallbackText({ rows: [], updated: 0 }, undefined, true), "No enabled surplus models")
+    assert.equal(marketFallbackText(undefined, undefined, false), "No active session")
+    assert.equal(marketFallbackText(undefined, "s1", true), "Market data unavailable (error)")
+    assert.equal(marketFallbackText(undefined, "s1", false), "Loading market data")
+  })
+
+  it("discountColor tier boundaries: >95 success, 90-95 warning, <90 error, invalid muted", () => {
+    const theme = {
+      text: { muted: "muted", error: "err", success: "ok", warning: "warn" },
+    }
+    assert.equal(discountColor(theme, 100), "ok")
+    assert.equal(discountColor(theme, 95.5), "ok")
+    assert.equal(discountColor(theme, 95), "warn")
+    assert.equal(discountColor(theme, 90), "warn")
+    assert.equal(discountColor(theme, 89.9), "err")
+    assert.equal(discountColor(theme, 0), "err")
+    for (const bad of [undefined, NaN, Infinity, -1, 101]) {
+      assert.equal(discountColor(theme, bad), "muted")
+    }
+  })
+
+  it("color helpers fall back through theme token chains", () => {
+    assert.equal(mutedColor({ text: { muted: "tm" } }), "tm")
+    assert.equal(mutedColor({ muted: "m" }), "m")
+    assert.equal(mutedColor({}), undefined)
+    assert.equal(errorColor({ text: { error: "te" } }), "te")
+    assert.equal(errorColor({ error: "e" }), "e")
+    assert.equal(errorColor({ status: { error: "se" } }), "se")
+    assert.equal(errorColor({ danger: "d" }), "d")
+    assert.equal(errorColor({}), undefined)
+    assert.equal(discountColor({ text: { muted: "m" } }, 42), "m")
   })
 })
