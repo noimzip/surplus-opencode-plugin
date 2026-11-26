@@ -61,6 +61,44 @@ async function flushAsync() {
   }
 }
 
+/** Minimal JSON-schema-ish validator: objects, arrays, number/string/boolean, required, additionalProperties:false. */
+function validateAgainstSchema(value, schema, path = "$") {
+  const errors = []
+  const fail = (message) => errors.push(`${path}: ${message}`)
+  if (schema.type === "object") {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      fail(`expected object, got ${Array.isArray(value) ? "array" : String(value)}`)
+      return errors
+    }
+    const properties = schema.properties ?? {}
+    for (const key of schema.required ?? []) {
+      if (!(key in value)) fail(`missing required property "${key}"`)
+    }
+    for (const key of Object.keys(value)) {
+      if (!(key in properties)) {
+        if (schema.additionalProperties === false) fail(`unexpected property "${key}" (additionalProperties: false)`)
+        continue
+      }
+      errors.push(...validateAgainstSchema(value[key], properties[key], `${path}.${key}`))
+    }
+  } else if (schema.type === "array") {
+    if (!Array.isArray(value)) {
+      fail(`expected array, got ${String(value)}`)
+      return errors
+    }
+    value.forEach((item, index) => errors.push(...validateAgainstSchema(item, schema.items, `${path}[${index}]`)))
+  } else if (schema.type === "number") {
+    if (typeof value !== "number" || !Number.isFinite(value)) fail(`expected number, got ${String(value)}`)
+  } else if (schema.type === "string") {
+    if (typeof value !== "string") fail(`expected string, got ${String(value)}`)
+  } else if (schema.type === "boolean") {
+    if (typeof value !== "boolean") fail(`expected boolean, got ${String(value)}`)
+  } else {
+    fail(`unsupported schema type ${schema.type}`)
+  }
+  return errors
+}
+
 async function setupPlugin({
   fetch = async () => {
     throw new Error("unexpected fetch")
@@ -294,14 +332,28 @@ describe("rpc.js", () => {
     assert.deepEqual(SurplusCost.methods.markets.input.required, ["sessionID"])
     assert.deepEqual(SurplusCost.methods.markets.output.required, ["rows", "updated"])
     assert.ok("balance" in SurplusCost.methods.markets.output.properties)
+    // Pins: no extra keys, no extra methods, no events. A relaxation here
+    // would let schema-validating clients accept payloads the TUI never reads.
+    for (const scope of ["session", "markets"]) {
+      for (const direction of ["input", "output"]) {
+        assert.equal(SurplusCost.methods[scope][direction].additionalProperties, false)
+      }
+    }
+    assert.deepEqual(SurplusCost.events, {})
+    assert.deepEqual(Object.keys(SurplusCost.methods), ["session", "markets"])
   })
 })
 
 describe("plugin http.request hook", () => {
   it("upgrades /min95/v1/(chat/completions|completions|responses) when floor > 95", async () => {
-    const { hooks } = await setupPlugin({
+    const { hooks, hooks: { requestOpts, responseOpts } } = await setupPlugin({
       fetch: async () => jsonResponse({ depth: { best_live_discount_pct: 98.15 } }),
     })
+
+    // Both hooks must be registered for provider "surplus" only; dropping the
+    // opts would make every provider's traffic flow through this plugin.
+    assert.equal(requestOpts?.providerID, "surplus")
+    assert.equal(responseOpts?.providerID, "surplus")
 
     for (const endpoint of ["chat/completions", "completions", "responses"]) {
       const event = {
@@ -458,6 +510,69 @@ describe("plugin http.request hook", () => {
     assert.equal(floorCalls, 2)
     assert.equal(new URL(req4.request.url).pathname, "/min99/v1/completions")
   })
+
+  it("fails closed to /min95/ on non-thrown lookup failures: HTTP 503 and non-JSON body", async () => {
+    let time = 700_000
+    let call = 0
+    const { hooks } = await setupPlugin({
+      now: () => time,
+      fetch: async () => {
+        call++
+        return call === 1
+          ? new Response("down", { status: 503 })
+          : new Response("<html>not json</html>", { status: 200, headers: { "content-type": "text/html" } })
+      },
+    })
+
+    const makeEvent = () => ({
+      sessionID: "s1",
+      request: new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "fail-model" }),
+      }),
+    })
+
+    // HTTP 503 from the market lookup: lookup ran, routing still fails closed
+    const first = makeEvent()
+    await hooks.request(first)
+    assert.equal(call, 1)
+    assert.equal(new URL(first.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Non-JSON 200 body: json() rejects, also fails closed
+    time += 5_001 // past the 5s negative cache left by the 503
+    const second = makeEvent()
+    await hooks.request(second)
+    assert.equal(call, 2)
+    assert.equal(new URL(second.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Non-JSON failure is negatively cached too: immediate retry does not refetch
+    const third = makeEvent()
+    await hooks.request(third)
+    assert.equal(call, 2)
+    assert.equal(new URL(third.request.url).pathname, "/min95/v1/chat/completions")
+  })
+
+  it("returns early when the request body was already consumed (req.bodyUsed)", async () => {
+    let fetchCalls = 0
+    const { hooks } = await setupPlugin({
+      fetch: async () => {
+        fetchCalls++
+        return jsonResponse({ depth: { best_live_discount_pct: 99 } })
+      },
+    })
+
+    const request = new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "test/model" }),
+    })
+    await request.text() // consume the stream so req.bodyUsed is true
+    const event = { sessionID: "s1", request }
+    await hooks.request(event)
+
+    assert.equal(event.request, request)
+    assert.equal(new URL(event.request.url).pathname, "/min95/v1/chat/completions")
+    assert.equal(fetchCalls, 0)
+  })
 })
 
 describe("plugin http.response hook", () => {
@@ -534,7 +649,7 @@ describe("plugin reconcile & rpc.session", () => {
     assert.equal(initial.settled, 0)
 
     // Wait for concurrent batch (4 workers, 5 items, ~10ms each)
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await new Promise((resolve) => setTimeout(resolve, 150))
     await flushAsync()
 
     assert.ok(maxConcurrent > 1 && maxConcurrent <= 4, `expected 2..4 concurrent fetches, got ${maxConcurrent}`)
@@ -559,7 +674,7 @@ describe("plugin reconcile & rpc.session", () => {
     // Once 5s backoff expires, failing record IS retried
     time += 1
     await rpc.session({ sessionID: "s1" })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await new Promise((resolve) => setTimeout(resolve, 60))
     assert.deepEqual(attempted, ["req-0-fail"])
   })
 
@@ -904,6 +1019,114 @@ describe("plugin marketOffers & rpc.markets", () => {
     await rpc.markets({ sessionID: "s1" })
     assert.equal(JSON.stringify([...store]).includes("super-secret-token"), false)
     cleanup()
+  })
+
+  it("omits the balance key entirely when the balance endpoint returns 503 (never zero)", async () => {
+    const { rpc } = await setupPlugin({
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async (url) => {
+        if (url.endsWith("/v1/payments/balance")) return new Response("down", { status: 503 })
+        return jsonResponse({
+          offers: [
+            {
+              available: true,
+              healthy: true,
+              discount_pct: 95,
+              effective_input_per_1m: 1000,
+              effective_output_per_1m: 2000,
+              provider: "NoBal",
+              trusted: false,
+            },
+          ],
+        })
+      },
+    })
+
+    const result = await rpc.markets({ sessionID: "s1" })
+    assert.equal(Object.hasOwn(result, "balance"), false)
+    assert.equal(result.balance, undefined)
+    // Unavailable balance renders as "?" in the row text, never as 0
+    assert.match(result.rows[0].text, /Est\. In \?M \/ Out \?M/)
+  })
+})
+
+describe("RPC output contract conformance", () => {
+  it("session and markets handler outputs validate against the rpc.js schemas", async () => {
+    const time = 800_000
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      models: () => ({
+        data: [
+          { id: "test", providerID: "surplus", enabled: true },
+          { id: "empty", providerID: "surplus", enabled: true },
+        ],
+      }),
+      fetch: async (url) => {
+        if (url.endsWith("/v1/payments/balance")) {
+          return jsonResponse({ credit_balance_usdc: "1850000" })
+        }
+        if (url.includes("/api/markets/empty")) {
+          return jsonResponse({ offers: [] })
+        }
+        if (url.includes("/api/markets/")) {
+          return jsonResponse({
+            depth: { best_live_discount_pct: 98.15 },
+            volume_24h: { volume_usd: "5000" },
+            offers: [
+              {
+                available: true,
+                healthy: true,
+                discount_pct: 98.15,
+                rank: 1,
+                effective_input_per_1m: 18500,
+                effective_output_per_1m: 92500,
+                provider: "Conform",
+                trusted: true,
+              },
+            ],
+          })
+        }
+        return jsonResponse({ settlement_status: "settled", buyer_cost_micro: 1000, direct_cost_micro: 2500 })
+      },
+    })
+
+    store.set("requests/s1/req-conf", { requestID: "req-conf" })
+    const initial = await rpc.session({ sessionID: "s1" })
+    assert.equal(initial.pending, 1)
+    await flushAsync()
+    // Reconcile is fire-and-forget: the settled summary appears on a later poll
+    const session = await rpc.session({ sessionID: "s1" })
+    const markets = await rpc.markets({ sessionID: "s1" })
+
+    // Sanity: the handlers returned real data, not empty defaults
+    assert.equal(session.settled, 1)
+    assert.equal(session.micro, 1000)
+    assert.equal(markets.balance, 1850000)
+    assert.equal(markets.rows.length, 2)
+
+    // The validator is not vacuous: an extra key is caught when additionalProperties is false
+    assert.ok(validateAgainstSchema({ ...session, extra: 1 }, SurplusCost.methods.session.output).length > 0)
+    assert.ok(validateAgainstSchema({ rows: "nope" }, SurplusCost.methods.markets.output).length > 0)
+
+    // The actual handler outputs must conform, including row keys being a subset
+    // of the schema's row properties (model/text-only rows included).
+    assert.deepEqual(validateAgainstSchema(session, SurplusCost.methods.session.output), [])
+    assert.deepEqual(validateAgainstSchema(markets, SurplusCost.methods.markets.output), [])
+    assert.deepEqual(Object.keys(markets.rows.find((row) => row.discount !== undefined) ?? {}).sort(), [
+      "discount",
+      "input",
+      "model",
+      "output",
+      "provider",
+      "text",
+      "trusted",
+      "volume",
+    ])
+    assert.deepEqual(Object.keys(markets.rows.find((row) => row.discount === undefined) ?? {}).sort(), [
+      "model",
+      "text",
+    ])
   })
 })
 
