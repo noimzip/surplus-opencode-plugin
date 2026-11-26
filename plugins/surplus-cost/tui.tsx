@@ -23,7 +23,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 function normalizeSettings(raw: any): typeof defaults {
   const out: any = { ...defaults }
-  if (typeof raw?.sort === "string" && raw.sort in sorts) out.sort = raw.sort
+  if (typeof raw?.sort === "string" && Object.hasOwn(sorts, raw.sort)) out.sort = raw.sort
   for (const key of Object.keys(fields)) {
     if (typeof raw?.[key] === "boolean") out[key] = raw[key]
   }
