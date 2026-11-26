@@ -1,7 +1,11 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, onCleanup, For } from "solid-js"
 import { SurplusCost } from "./rpc.js"
-import { defaults, sorts, fields, sortRows, rowText } from "./display.js"
+import { defaults, sorts, fields, sortRows, rowText, validDiscount } from "./display.js"
+
+const SESSION_POLL_INTERVAL_MS = 5_000
+const MARKET_POLL_INTERVAL_MS = 60_000
+const MICRO_PER_USD = 1_000_000
 
 type SessionValue = {
   micro: number
@@ -29,6 +33,47 @@ type MarketData = {
   balance?: number
 }
 
+type RefreshOptions = { force?: boolean; bypassCache?: boolean }
+type Refresh = (opts?: RefreshOptions) => Promise<void>
+
+type PollingOptions<T> = {
+  sessionID: string | undefined
+  intervalMs: number
+  invoke: (bypassCache: boolean) => Promise<T>
+  onReset: () => void
+  onSuccess: (result: T) => void
+  onError: () => void
+}
+
+function startPolling<T>(options: PollingOptions<T>): Refresh {
+  const { sessionID, intervalMs, invoke, onReset, onSuccess, onError } = options
+  let active = true
+  let busy = false
+  let seq = 0
+  onReset()
+  const refresh: Refresh = async ({ force = false, bypassCache = false } = {}) => {
+    if (!sessionID) return
+    if (!force && busy) return
+    const id = ++seq
+    busy = true
+    try {
+      const result = await invoke(bypassCache)
+      if (active && id === seq) onSuccess(result)
+    } catch {
+      if (active && id === seq) onError()
+    } finally {
+      if (id === seq) busy = false
+    }
+  }
+  void refresh({ force: true })
+  const timer = setInterval(() => void refresh(), intervalMs)
+  onCleanup(() => {
+    active = false
+    clearInterval(timer)
+  })
+  return refresh
+}
+
 function mutedColor(theme: any) {
   return theme?.text?.muted ?? theme?.muted
 }
@@ -38,7 +83,7 @@ function errorColor(theme: any) {
 }
 
 function discountColor(theme: any, discount: number | undefined) {
-  if (typeof discount !== "number" || !Number.isFinite(discount) || discount < 0 || discount > 100) {
+  if (!validDiscount(discount)) {
     return mutedColor(theme)
   }
   if (discount > 95) {
@@ -56,7 +101,7 @@ function formatSessionCost(value: SessionValue | undefined, sessionID: string | 
   const stale = sessionError ? " [stale]" : ""
   if (!value.settled && !value.pending) return `Surplus cost: None recorded${stale}`
   const pendingText = value.pending ? ` / ${value.pending} pending` : ""
-  const costLine = `Surplus cost: $${(value.micro / 1_000_000).toFixed(6)} (${value.settled} settled${pendingText})${stale}`
+  const costLine = `Surplus cost: $${(value.micro / MICRO_PER_USD).toFixed(6)} (${value.settled} settled${pendingText})${stale}`
   let directLine = "vs. direct: Unknown"
   if (value.compared > 0 && value.directMicro > 0) {
     const pct = (1 - value.comparedMicro / value.directMicro) * 100
@@ -79,7 +124,7 @@ function formatMarketsHeader(settings: typeof defaults, markets: MarketData | un
   if (settings.balance) {
     const balance = markets?.balance
     const balanceText = typeof balance === "number" && Number.isFinite(balance)
-      ? `$${(balance / 1e6).toFixed(4)}`
+      ? `$${(balance / MICRO_PER_USD).toFixed(4)}`
       : "Unknown"
     lines.push(`\nBalance: ${balanceText}`)
   }
@@ -165,8 +210,8 @@ export default Plugin.define({
         const [markets, setMarkets] = createSignal<MarketData>()
         const [marketsError, setMarketsError] = createSignal(false)
 
-        let activeSessionRefresh: ((opts?: { force?: boolean }) => Promise<void>) | undefined
-        let activeMarketRefresh: ((opts?: { force?: boolean; bypassCache?: boolean }) => Promise<void>) | undefined
+        let activeSessionRefresh: Refresh | undefined
+        let activeMarketRefresh: Refresh | undefined
 
         const runManualRefresh = async () => {
           await Promise.all([
@@ -181,76 +226,51 @@ export default Plugin.define({
 
         createEffect(() => {
           const sessionID = props.sessionID
-          let active = true
-          let busy = false
-          let seq = 0
           let prevSettled: number | undefined
-          setValue(undefined)
-          setSessionError(false)
-          const refresh = async ({ force = false } = {}) => {
-            if (!sessionID) return
-            if (!force && busy) return
-            const id = ++seq
-            busy = true
-            try {
-              const result = await rpc.session({ sessionID })
-              if (active && id === seq) {
-                const settledIncreased = prevSettled !== undefined && result.settled > prevSettled
-                prevSettled = result.settled
-                setValue(result)
-                setSessionError(false)
-                if (settledIncreased) {
-                  void activeMarketRefresh?.({ force: true, bypassCache: false })
-                }
+          const refresh = startPolling({
+            sessionID,
+            intervalMs: SESSION_POLL_INTERVAL_MS,
+            invoke: () => rpc.session({ sessionID }),
+            onReset: () => {
+              setValue(undefined)
+              setSessionError(false)
+            },
+            onSuccess: (result) => {
+              const settledIncreased = prevSettled !== undefined && result.settled > prevSettled
+              prevSettled = result.settled
+              setValue(result)
+              setSessionError(false)
+              if (settledIncreased) {
+                void activeMarketRefresh?.({ force: true, bypassCache: false })
               }
-            } catch {
-              if (active && id === seq) setSessionError(true)
-            } finally {
-              if (id === seq) busy = false
-            }
-          }
+            },
+            onError: () => setSessionError(true),
+          })
           activeSessionRefresh = refresh
-          void refresh({ force: true })
-          const timer = setInterval(() => void refresh(), 5000)
           onCleanup(() => {
-            active = false
             if (activeSessionRefresh === refresh) activeSessionRefresh = undefined
-            clearInterval(timer)
           })
         })
 
         createEffect(() => {
           const sessionID = props.sessionID
-          let active = true
-          let busy = false
-          let seq = 0
-          setMarketsError(false)
-          const refresh = async ({ force = false, bypassCache = false } = {}) => {
-            if (!sessionID) return
-            if (!force && busy) return
-            const id = ++seq
-            busy = true
-            try {
-              const result = await (rpc.markets as (args: { sessionID: string; refresh?: boolean }) => Promise<MarketData>)(
+          const refresh = startPolling<MarketData>({
+            sessionID,
+            intervalMs: MARKET_POLL_INTERVAL_MS,
+            invoke: (bypassCache) =>
+              (rpc.markets as (args: { sessionID: string; refresh?: boolean }) => Promise<MarketData>)(
                 bypassCache ? { sessionID, refresh: true } : { sessionID },
-              )
-              if (active && id === seq) {
-                setMarkets(result)
-                setMarketsError(false)
-              }
-            } catch {
-              if (active && id === seq) setMarketsError(true)
-            } finally {
-              if (id === seq) busy = false
-            }
-          }
+              ),
+            onReset: () => setMarketsError(false),
+            onSuccess: (result) => {
+              setMarkets(result)
+              setMarketsError(false)
+            },
+            onError: () => setMarketsError(true),
+          })
           activeMarketRefresh = refresh
-          void refresh({ force: true })
-          const timer = setInterval(() => void refresh(), 60000)
           onCleanup(() => {
-            active = false
             if (activeMarketRefresh === refresh) activeMarketRefresh = undefined
-            clearInterval(timer)
           })
         })
 

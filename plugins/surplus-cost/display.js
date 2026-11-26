@@ -4,19 +4,30 @@ export const defaults = { sort: "discount", provider: true, trust: true, discoun
 export const sorts = { discount: "By discount", input: "By input price", output: "By output price", model: "By model name", volume: "By 24h volume" }
 export const fields = { provider: "Provider", trust: "Trusted / Untrusted", discount: "Discount", prices: "Input/Output prices", estimates: "Available tokens estimate", balance: "Balance" }
 
+const NUMERIC_SORT_KEYS = ["discount", "input", "output", "volume"]
+const ASCENDING_SORT_KEYS = ["input", "output"]
+
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value)
+}
+
+export function validDiscount(value) {
+  return isFiniteNumber(value) && value >= 0 && value <= 100
+}
+
 export function sortRows(rows, sort) {
   return [...rows].sort((a, b) => {
     if (sort === "model") return a.model.localeCompare(b.model)
-    const key = ["discount", "input", "output", "volume"].includes(sort) ? sort : "discount"
+    const key = NUMERIC_SORT_KEYS.includes(sort) ? sort : "discount"
     const x = a[key], y = b[key]
-    const ax = typeof x === "number" && Number.isFinite(x), by = typeof y === "number" && Number.isFinite(y)
+    const ax = isFiniteNumber(x), by = isFiniteNumber(y)
     if (!ax || !by) return ax ? -1 : by ? 1 : a.model.localeCompare(b.model)
-    return (key === "input" || key === "output" ? x - y : y - x) || a.model.localeCompare(b.model)
+    return (ASCENDING_SORT_KEYS.includes(key) ? x - y : y - x) || a.model.localeCompare(b.model)
   })
 }
 
 export function rowText(row, settings = defaults, balance) {
-  if (!row || typeof row.discount !== "number" || !Number.isFinite(row.discount) || row.discount < 0 || row.discount > 100) {
+  if (!row || !validDiscount(row.discount)) {
     return typeof row?.text === "string" ? row.text : ""
   }
   const opts = settings ?? defaults
