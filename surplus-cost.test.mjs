@@ -285,6 +285,40 @@ describe("display.js", () => {
     assert.equal(rowText({ model: "m", discount: 105, text: "Too high" }, defaults, 100), "Too high")
     assert.equal(rowText(null, defaults, 100), "")
   })
+
+  it("falls back to defaults when settings is null and omits non-string provider", () => {
+    const row = { model: "m", discount: 95, provider: "NullSet", trusted: true, input: 1000, output: 2000 }
+    assert.equal(rowText(row, null, 1_000_000), rowText(row, defaults, 1_000_000))
+
+    const numericProvider = rowText({ model: "m", discount: 95, provider: 42, trusted: true, input: 1000, output: 2000 }, defaults, 1_000_000)
+    assert.equal(numericProvider.split("\n")[0], "  95.00% T")
+  })
+
+  it("renders only price lines when all heading toggles are off", () => {
+    const row = { model: "m", discount: 95, provider: "OffCo", trusted: true, input: 1000, output: 2000 }
+    const text = rowText(row, { ...defaults, discount: false, provider: false, trust: false }, 1_000_000)
+    const lines = text.split("\n")
+    assert.equal(lines.length, 2)
+    assert.match(lines[0], /^  In \$0\.0010 \/ Out \$0\.0020$/)
+    assert.match(lines[1], /^  Est\. In 1000\.00M \/ Out 500\.00M$/)
+    assert.doesNotMatch(text, /95\.00%|OffCo|[TU]$/)
+  })
+
+  it("sortRows falls back to model compare for non-finite numeric keys", () => {
+    const nonFiniteDiscount = [
+      { model: "z", discount: Infinity },
+      { model: "b", discount: NaN },
+      { model: "a", discount: 92 },
+    ]
+    assert.deepEqual(sortRows(nonFiniteDiscount, "discount").map((row) => row.model), ["a", "b", "z"])
+
+    const nonFiniteInput = [
+      { model: "z", input: NaN },
+      { model: "b", input: Infinity },
+      { model: "a", input: 5 },
+    ]
+    assert.deepEqual(sortRows(nonFiniteInput, "input").map((row) => row.model), ["a", "b", "z"])
+  })
 })
 
 describe("rpc.js", () => {
