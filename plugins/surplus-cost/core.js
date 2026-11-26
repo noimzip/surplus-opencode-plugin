@@ -37,6 +37,11 @@ export function bestDiscountFloor(market) {
     : null
 }
 
+function finiteRank(offer) {
+  const value = offer?.rank
+  return typeof value === "number" && Number.isFinite(value) ? value : null
+}
+
 export function bestOffer(market) {
   if (!Array.isArray(market?.offers)) return null
   const eligible = market.offers.filter(
@@ -49,7 +54,17 @@ export function bestOffer(market) {
       offer.discount_pct >= 0 &&
       offer.discount_pct <= 100
   )
-  eligible.sort((a, b) => b.discount_pct - a.discount_pct || (a.rank ?? Infinity) - (b.rank ?? Infinity))
+  eligible.sort((a, b) => {
+    const byDiscount = b.discount_pct - a.discount_pct
+    if (byDiscount !== 0) return byDiscount
+    const ar = finiteRank(a)
+    const br = finiteRank(b)
+    // Rankless offers tie at 0 (never NaN); a concrete rank beats a missing one.
+    if (ar === null && br === null) return 0
+    if (ar === null) return 1
+    if (br === null) return -1
+    return ar - br
+  })
   const offer = eligible[0]
   if (!offer) return null
   return {

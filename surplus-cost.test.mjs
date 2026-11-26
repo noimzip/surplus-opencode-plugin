@@ -907,6 +907,171 @@ describe("plugin marketOffers & rpc.markets", () => {
   })
 })
 
+describe("server fixes: settlement backoff, negative floor cache, rankless ties, teardown", () => {
+  it("pending settlement is backed off exponentially and not re-polled every cycle", async () => {
+    let time = 400_000
+    let fetchCalls = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async () => {
+        fetchCalls++
+        return jsonResponse({ settlement_status: "pending", buyer_cost_micro: null })
+      },
+    })
+
+    store.set("requests/s1/req-pending", { requestID: "req-pending" })
+    const first = await rpc.session({ sessionID: "s1" })
+    assert.equal(first.pending, 1)
+    await flushAsync()
+    assert.equal(fetchCalls, 1)
+    assert.deepEqual(store.get("requests/s1/req-pending"), { requestID: "req-pending" })
+
+    // Within the 5s base backoff: no re-fetch despite the record still pending
+    time += 4_999
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 1)
+
+    // After 5s: retried once, and backoff doubles for the next cycle
+    time += 1
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 2)
+
+    time += 5_000 // inside the second (10s) backoff window
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 2)
+
+    time += 5_001 // second window expires
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(fetchCalls, 3)
+  })
+
+  it("pending record settles on a later retry and then clears its backoff", async () => {
+    let time = 450_000
+    let callNum = 0
+    const { store, rpc } = await setupPlugin({
+      now: () => time,
+      env: { SURPLUS_API_KEY: "env-key" },
+      fetch: async () => {
+        callNum++
+        return jsonResponse(
+          callNum === 1
+            ? { settlement_status: "pending", buyer_cost_micro: null }
+            : { settlement_status: "settled", buyer_cost_micro: 700, direct_cost_micro: 1400 },
+        )
+      },
+    })
+
+    store.set("requests/s1/req-late", { requestID: "req-late" })
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.deepEqual(store.get("requests/s1/req-late"), { requestID: "req-late" })
+
+    time += 5_001
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.deepEqual(store.get("requests/s1/req-late"), {
+      requestID: "req-late",
+      micro: 700,
+      directMicro: 1400,
+      directChecked: true,
+      directAttempts: 1,
+    })
+
+    // Settled + directChecked: never reconciled again
+    callNum = 0
+    time += 60_000
+    await rpc.session({ sessionID: "s1" })
+    await flushAsync()
+    assert.equal(callNum, 0)
+  })
+
+  it("failed floor lookups are negatively cached under a short TTL and still fail closed", async () => {
+    let time = 500_000
+    let fetchCalls = 0
+    const { hooks } = await setupPlugin({
+      now: () => time,
+      fetch: async () => {
+        fetchCalls++
+        throw new Error("market API down")
+      },
+    })
+
+    const makeEvent = () => ({
+      sessionID: "s1",
+      request: new Request("https://api.surplusintelligence.ai/min95/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "down-model" }),
+      }),
+    })
+
+    const first = makeEvent()
+    await hooks.request(first)
+    assert.equal(fetchCalls, 1)
+    assert.equal(new URL(first.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Immediately after: negative cache hit, no refetch, still fails closed
+    const second = makeEvent()
+    await hooks.request(second)
+    assert.equal(fetchCalls, 1)
+    assert.equal(new URL(second.request.url).pathname, "/min95/v1/chat/completions")
+
+    // Past the 5s negative TTL: refetch attempted (and still fails closed)
+    time += 5_001
+    const third = makeEvent()
+    await hooks.request(third)
+    assert.equal(fetchCalls, 2)
+    assert.equal(new URL(third.request.url).pathname, "/min95/v1/chat/completions")
+  })
+
+  it("bestOffer: equal-discount rankless offers are a stable tie; rank beats rankless", () => {
+    const rankless = [
+      { available: true, healthy: true, discount_pct: 96, provider: "a" },
+      { available: true, healthy: true, discount_pct: 96, provider: "b" },
+    ]
+    // NaN comparator would make order unspecified; 0 keeps input order
+    assert.deepEqual(bestOffer({ offers: [...rankless] }).provider, "a")
+    assert.deepEqual(bestOffer({ offers: [...rankless] }).provider, "a")
+
+    const rankedFirst = bestOffer({
+      offers: [
+        { available: true, healthy: true, discount_pct: 96, provider: "rankless" },
+        { available: true, healthy: true, discount_pct: 96, rank: 1, provider: "ranked" },
+      ],
+    })
+    assert.equal(rankedFirst.provider, "ranked")
+  })
+
+  it("teardown clears market cache: markets() after cleanup does not refetch", async () => {
+    let time = 600_000
+    let marketFetchCount = 0
+    const { rpc, cleanup } = await setupPlugin({
+      now: () => time,
+      fetch: async (url) => {
+        if (url.includes("/api/markets/")) {
+          marketFetchCount++
+          return jsonResponse({ offers: [] })
+        }
+        throw new Error(`unexpected ${url}`)
+      },
+    })
+
+    await rpc.markets({ sessionID: "s1" })
+    assert.equal(marketFetchCount, 1)
+
+    cleanup()
+    time += 120_000 // well past the 60s TTL
+    const result = await rpc.markets({ sessionID: "s1" })
+    assert.equal(marketFetchCount, 1)
+    assert.deepEqual(result.rows, [])
+    assert.equal(typeof result.updated, "number")
+  })
+})
+
 describe("default plugin export & tui.tsx transpile", () => {
   it("exports defaultPlugin created via Plugin.define(createSurplusCostPlugin())", async () => {
     assert.equal(defaultPlugin.id, "surplus-cost")

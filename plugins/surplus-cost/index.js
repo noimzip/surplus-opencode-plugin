@@ -5,6 +5,7 @@ import { settledMicro, summarize, validMicro, bestDiscountFloor, bestOffer, form
 const API = "https://api.surplusintelligence.ai/v1/requests/"
 const ORIGIN = "https://api.surplusintelligence.ai"
 const FLOOR_CACHE_TTL_MS = 20000
+const FLOOR_NEGATIVE_TTL_MS = 5000
 const MARKET_CACHE_TTL_MS = 60000
 const RECONCILE_CONCURRENCY = 4
 const RETRY_BASE_MS = 5000
@@ -43,7 +44,9 @@ export function createSurplusCostPlugin(deps = {}) {
         if (!refresh && marketCache && now() - marketCache.updated < MARKET_CACHE_TTL_MS) return marketCache
         if (!refresh && marketPromise) return marketPromise
         const promise = (async () => {
+          if (closed) return { rows: [], updated: now() }
           const result = await ctx.model.list()
+          if (closed) return { rows: [], updated: now() }
           const models = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data : []
           const selected = models.filter((model) => model?.providerID === "surplus" && model.enabled !== false)
           let okCount = 0
@@ -60,7 +63,7 @@ export function createSurplusCostPlugin(deps = {}) {
             } catch { return { model: model.id, text: "Market data unavailable" } }
           }))
           const snapshot = { rows, updated: now() }
-          if (selected.length === 0 || okCount > 0) marketCache = snapshot
+          if (!closed && (selected.length === 0 || okCount > 0)) marketCache = snapshot
           return snapshot
         })()
         marketPromise = promise
@@ -96,8 +99,9 @@ export function createSurplusCostPlugin(deps = {}) {
       }
 
       async function getModelFloor(model) {
+        if (closed) return null
         const cached = floorCache.get(model)
-        if (cached && now() - cached.updated < FLOOR_CACHE_TTL_MS) return cached.floor
+        if (cached && now() - cached.updated < (cached.ttl ?? FLOOR_CACHE_TTL_MS)) return cached.floor
         const existing = floorInflight.get(model)
         if (existing) return existing
         const promise = (async () => {
@@ -105,11 +109,20 @@ export function createSurplusCostPlugin(deps = {}) {
             const market = await fetchFn(`${ORIGIN}/api/markets/${encodeURIComponent(model)}`, {
               signal: AbortSignal.timeout(3000),
             })
-            if (!market.ok) return null
+            if (closed) return null
+            if (!market.ok) {
+              // Negative-cache the failure under a short TTL so a market-API outage
+              // does not add a fresh up-to-3s fetch to every inference request.
+              // Routing still fails closed to /min95/.
+              floorCache.set(model, { floor: null, updated: now(), ttl: FLOOR_NEGATIVE_TTL_MS })
+              return null
+            }
             const floor = bestDiscountFloor(await market.json())
+            if (closed) return null
             floorCache.set(model, { floor, updated: now() })
             return floor
           } catch {
+            if (!closed) floorCache.set(model, { floor: null, updated: now(), ttl: FLOOR_NEGATIVE_TTL_MS })
             return null
           } finally {
             if (floorInflight.get(model) === promise) floorInflight.delete(model)
@@ -162,7 +175,10 @@ export function createSurplusCostPlugin(deps = {}) {
           const row = await response.json()
           const micro = settledMicro(row)
           if (micro === null) {
-            retryState.delete(record.key)
+            // Settlement is still pending (or the charge is not yet trustworthy).
+            // Keep the record pending but back off exponentially: without this the
+            // 5s UI poll would re-fetch every pending record on every cycle.
+            recordFailure(record.key)
             return
           }
           const directMicro = validMicro(row.direct_cost_micro)
@@ -273,6 +289,9 @@ export function createSurplusCostPlugin(deps = {}) {
         retryState.clear()
         floorCache.clear()
         floorInflight.clear()
+        marketCache = undefined
+        marketPromise = undefined
+        inflight.clear()
       }
     },
   }
